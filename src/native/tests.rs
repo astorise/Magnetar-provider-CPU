@@ -3432,6 +3432,140 @@ fn ngram_ple_reads_its_projections_in_place() {
     assert_eq!(executor.state.materialized.lock().unwrap().0, 0);
 }
 
+/// Where a gated-delta mixer's time goes at the real export's dimensions, on
+/// 1 and 3 threads: the whole Kernel, then its parts run on their own (the
+/// input projections, the recurrence between them, the output projection and
+/// the copies of the states). A timing diagnostic, `--release -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "timing diagnostic"]
+fn the_mixer_phase_timing_at_the_real_exports_dimensions() {
+    use magnetar_provider_api::operator_semantics::{
+        GatedDeltaMixer, gated_delta_mixer_from_attributes,
+        gated_delta_mixer_from_projections_across,
+    };
+    let mixer = RealMixer::new();
+    let config: GatedDeltaMixer = gated_delta_mixer_from_attributes(&mixer.attributes).unwrap();
+    let repeats = 40_u32;
+    let average = |started: std::time::Instant| started.elapsed() / repeats;
+    for (threads, tokens) in [(1_usize, 1_u64), (3, 1), (3, 6)] {
+        let (executor, invocation) = mixer.executor(threads, tokens);
+        let state = &executor.state;
+        let ids: Vec<&TensorResourceId> = invocation
+            .inputs
+            .iter()
+            .map(|input| &input.resource.id)
+            .collect();
+        let run = || {
+            state
+                .run_multi(executor.reference(), &invocation)
+                .unwrap()
+                .unwrap()
+        };
+        // Warm up, and keep the outputs for the pieces.
+        let outputs = run();
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            std::hint::black_box(run());
+        }
+        let whole = average(started);
+
+        let x = executor.reference().read_tensor(ids[0]).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            for &id in &ids[3..=6] {
+                std::hint::black_box(
+                    state
+                        .project(executor.reference(), &x, id)
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+        }
+        let inputs = average(started);
+        let projections: Vec<HostTensor> = (3..=6)
+            .map(|index| {
+                state
+                    .project(executor.reference(), &x, ids[index])
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            std::hint::black_box(
+                state
+                    .project(executor.reference(), &outputs[0], ids[11])
+                    .map(|_| ()),
+            );
+        }
+        let _ = started;
+        let normalized = {
+            let started = std::time::Instant::now();
+            let tensor =
+                HostTensor::new([tokens, 6144], vec![0.01; tokens as usize * 6144]).unwrap();
+            for _ in 0..repeats {
+                std::hint::black_box(
+                    state
+                        .project(executor.reference(), &tensor, ids[11])
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            (average(started), tensor)
+        };
+        let (output_projection, _) = normalized;
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            std::hint::black_box([1, 2, 7, 8, 9, 10].map(|index| {
+                executor
+                    .reference()
+                    .input_tensor(&invocation, index)
+                    .unwrap()
+            }));
+        }
+        let copies = average(started);
+        let (states, small) = (
+            [
+                executor.reference().input_tensor(&invocation, 1).unwrap(),
+                executor.reference().input_tensor(&invocation, 2).unwrap(),
+            ],
+            [7, 8, 9, 10].map(|index| {
+                executor
+                    .reference()
+                    .input_tensor(&invocation, index)
+                    .unwrap()
+            }),
+        );
+        let pool = state.pool_for(tokens as usize);
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            std::hint::black_box(
+                gated_delta_mixer_from_projections_across(
+                    [
+                        &projections[0].data,
+                        &projections[1].data,
+                        &projections[2].data,
+                        &projections[3].data,
+                    ],
+                    tokens,
+                    [&states[0], &states[1]],
+                    [&small[0], &small[1], &small[2], &small[3]],
+                    config,
+                    &|tasks, task| pool.run(tasks, task),
+                )
+                .unwrap(),
+            );
+        }
+        let recurrence = average(started);
+        eprintln!(
+            "{threads} thread(s), {tokens} token(s): whole {whole:?}; input projections {inputs:?}, \
+             recurrence and its checks {recurrence:?}, output projection {output_projection:?}, \
+             copies of the inputs {copies:?}"
+        );
+    }
+}
+
 /// A profiled executor reports each Kernel's invocations and seconds, longest
 /// first, and starts afresh after the report.
 #[test]

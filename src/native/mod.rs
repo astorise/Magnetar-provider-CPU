@@ -1213,10 +1213,31 @@ impl NativeState {
         let tables: Vec<Arc<ExpertTable>> = (2..5)
             .map(|index| self.expert_table(&invocation.inputs.get(index)?.resource.id))
             .collect::<Option<_>>()?;
+        // Only the plain form is read from tables: SiLU experts, softmax
+        // routing, every expert on this Device, no per-expert scale. Any other
+        // goes to the dense kernel, which finds the whole tables through
+        // `materialize`.
+        let experts = ReferenceCpuExecutor::attribute_integer(&invocation.attributes, "experts")
+            .filter(|experts| *experts > 0)?;
+        let top_k = ReferenceCpuExecutor::attribute_integer(&invocation.attributes, "top_k")
+            .filter(|top_k| *top_k > 0)?;
+        let silu = match invocation.attributes.get("activation") {
+            None => true,
+            Some(OperatorAttributeValue::String(name)) => name == "silu",
+            Some(_) => false,
+        };
+        let plain_routing =
+            operator_semantics::sigmoid_routing_from_attributes(&invocation.attributes, top_k)
+                .is_ok_and(|sigmoid| sigmoid.is_none());
+        if invocation.inputs.len() != 5
+            || !silu
+            || !plain_routing
+            || operator_semantics::moe_local_experts(&invocation.attributes, experts)
+                != (0, experts)
+        {
+            return None;
+        }
         Some((|| {
-            let unsupported = |attribute: &str| KernelError::KernelAttributeUnsupported {
-                attribute: format!("moe-experts over expert tables: {attribute}"),
-            };
             let integer = |name: &str| {
                 ReferenceCpuExecutor::attribute_integer(&invocation.attributes, name)
                     .filter(|value| *value > 0)
@@ -1233,28 +1254,6 @@ impl NativeState {
                     false,
                 ),
             };
-            // Only the plain form: SiLU experts, softmax routing, every
-            // expert on this Device, no per-expert scale.
-            if invocation.inputs.len() != 5
-                || !matches!(
-                    invocation.attributes.get("activation"),
-                    None | Some(OperatorAttributeValue::String(_))
-                )
-                || matches!(
-                    invocation.attributes.get("activation"),
-                    Some(OperatorAttributeValue::String(name)) if name != "silu"
-                )
-                || operator_semantics::moe_local_experts(&invocation.attributes, routing.experts)
-                    != (0, routing.experts)
-                || operator_semantics::sigmoid_routing_from_attributes(
-                    &invocation.attributes,
-                    routing.top_k,
-                )
-                .map_err(KernelError::from)?
-                .is_some()
-            {
-                return Err(unsupported("only the plain form is read from tables"));
-            }
             let hidden_states = executor.input_tensor(invocation, 0)?;
             let logits = executor.input_tensor(invocation, 1)?;
             let (tokens, hidden) = hidden_states.rows_cols().map_err(KernelError::from)?;
@@ -1768,6 +1767,18 @@ impl PackedWeights for NativeState {
     fn materialize(&self, id: &TensorResourceId) -> Option<HostTensor> {
         if let Some(weight) = self.weight(id) {
             return Some(self.expand(&weight));
+        }
+        // A Kernel that does not read experts by expert (another form of
+        // `moe-experts`, or any other reader of the stacked tensor) gets what
+        // staging the tensor would have given it: the whole table, kept packed
+        // from now on, then expanded as a packed weight is.
+        if let Some(table) = self.expert_table(id) {
+            let whole = Arc::new(table.whole().ok()?);
+            self.packed
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Arc::clone(&whole));
+            return Some(self.expand(&whole));
         }
         let weight = self.compact(id)?;
         let started = std::time::Instant::now();

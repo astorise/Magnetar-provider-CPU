@@ -2528,6 +2528,65 @@ fn moe_experts_read_from_tables_match_the_reference_kernel() {
     }
 }
 
+/// A form of `moe-experts` the table kernel does not read (GELU experts here)
+/// is left to the dense kernel, and any other reader of the stacked tensor
+/// gets what staging it would have given: the whole table, kept packed from
+/// then on.
+#[test]
+fn another_reader_of_an_expert_table_gets_the_whole_table() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use magnetar_provider_api::{ExpertTable, ProviderExecutionApi};
+    let (experts, rows, cols) = (3_u64, 4_u64, 64_u64);
+    let weight = packed(PackedWeightFormat::Q8_0, experts * rows, cols, true, 321);
+    let executor = NativeCpuExecutor::with_settings(true, false, 1);
+    let ids: Vec<TensorResourceId> = (0..5)
+        .map(|index| TensorResourceId::new(format!("moe.{index}")))
+        .collect();
+    for id in &ids[2..] {
+        let memory = Arc::new(MemoryExperts {
+            bytes: weight.bytes().to_vec(),
+            reads: Mutex::new(Vec::new()),
+            hints: Mutex::new(Vec::new()),
+        });
+        let table =
+            ExpertTable::new(memory, PackedWeightFormat::Q8_0, experts, rows, cols).unwrap();
+        executor.write_expert_table(id.clone(), table).unwrap();
+    }
+    let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+    for (name, value) in [
+        ("activation", Value::String("gelu".into())),
+        ("routing_scoring", Value::String("sigmoid".into())),
+    ] {
+        let attributes = BTreeMap::from([
+            ("experts".to_string(), Value::Integer(experts as i64)),
+            ("top_k".to_string(), Value::Integer(2)),
+            (name.to_string(), value),
+        ]);
+        let invocation = invocation_reading("moe-experts", &inputs).with_attributes(attributes);
+        assert!(
+            executor
+                .state
+                .run(executor.reference(), &invocation)
+                .is_none(),
+            "{name}: left to the dense kernel"
+        );
+    }
+    assert!(executor.state.weight(&ids[2]).is_none());
+    let tensor = executor
+        .state
+        .materialize(&ids[2])
+        .expect("the whole table");
+    let staged = weight.dequantize();
+    assert_eq!(tensor.shape, staged.shape);
+    assert_eq!(tensor.data, staged.data);
+    assert!(
+        executor.state.weight(&ids[2]).is_some(),
+        "kept packed from then on"
+    );
+    assert!(executor.state.expert_table(&ids[2]).is_some());
+    assert_eq!(executor.state.materialized.lock().unwrap().0, 1);
+}
+
 /// A profiled executor reports each Kernel's invocations and seconds, longest
 /// first, and starts afresh after the report.
 #[test]

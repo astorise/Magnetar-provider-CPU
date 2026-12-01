@@ -1766,31 +1766,31 @@ impl NativeState {
                     .ok_or_else(shape_error)??;
                 projections.push(product.data);
             }
-            let states = [
-                executor.input_tensor(invocation, 1)?,
-                executor.input_tensor(invocation, 2)?,
-            ];
-            let weights = [7, 8, 9, 10].map(|index| executor.input_tensor(invocation, index));
-            let [convolution, a_log, dt_bias, norm] = weights;
             // The recurrence's 48 value heads share no state: the pool runs
             // them side by side (what a decode step spent half its time on,
-            // on one thread), with the sequential values bit for bit.
+            // on one thread), with the sequential values bit for bit. The
+            // states and the small weights are borrowed where they are
+            // stored (the recurrent state is 3 MB a layer: copying it showed
+            // in the call); the pool's tasks never read the storage, which
+            // the borrow holds.
             let pool = self.pool_for(tokens as usize);
             let [normalized, convolution_state, recurrent_state] =
-                operator_semantics::gated_delta_mixer_from_projections_across(
-                    [
-                        &projections[0],
-                        &projections[1],
-                        &projections[2],
-                        &projections[3],
-                    ],
-                    tokens,
-                    [&states[0], &states[1]],
-                    [&convolution?, &a_log?, &dt_bias?, &norm?],
-                    config,
-                    &|tasks, task| pool.run(tasks, task),
-                )
-                .map_err(KernelError::from)?;
+                executor.with_inputs(invocation, &[1, 2, 7, 8, 9, 10], |inputs| {
+                    operator_semantics::gated_delta_mixer_from_projections_across(
+                        [
+                            &projections[0],
+                            &projections[1],
+                            &projections[2],
+                            &projections[3],
+                        ],
+                        tokens,
+                        [inputs[0], inputs[1]],
+                        [inputs[2], inputs[3], inputs[4], inputs[5]],
+                        config,
+                        &|tasks, task| pool.run(tasks, task),
+                    )
+                    .map_err(KernelError::from)
+                })?;
             let output = self
                 .project(executor, &normalized, id(11))
                 .ok_or_else(shape_error)??;

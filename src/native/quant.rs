@@ -69,7 +69,7 @@ fn signed_grid(grid: u64, signs: u8, out: &mut [i8]) {
 }
 
 /// Every packed format, indexed by the code the kernels are specialized on.
-const FORMATS: [PackedWeightFormat; 14] = [
+const FORMATS: [PackedWeightFormat; 16] = [
     PackedWeightFormat::Q8_0,
     PackedWeightFormat::Q4K,
     PackedWeightFormat::Q6K,
@@ -84,6 +84,8 @@ const FORMATS: [PackedWeightFormat; 14] = [
     PackedWeightFormat::Iq3S,
     PackedWeightFormat::Q5K,
     PackedWeightFormat::Q4_0,
+    PackedWeightFormat::Iq1M,
+    PackedWeightFormat::Q2_0,
 ];
 
 fn format_code(format: PackedWeightFormat) -> u8 {
@@ -258,6 +260,46 @@ fn decode(format: PackedWeightFormat, block: &[u8], run: usize, out: &mut Run) {
             }
             let scale = d * (0.5 + (aux >> 28) as f32) * 0.5;
             out.scale = [scale, scale];
+            out.min = [0.0, 0.0];
+        }
+        // `Q2_0`: two-bit codes standing for `code - 1`, two runs per block.
+        PackedWeightFormat::Q2_0 => {
+            let d = half(block, 0);
+            for (j, q) in out.q.iter_mut().enumerate() {
+                let code = (block[2 + 8 * run + j / 4] >> (2 * (j % 4))) & 3;
+                *q = code as i8 - 1;
+            }
+            out.scale = [d, d];
+            out.min = [0.0, 0.0];
+        }
+        // `IQ1_M`: a run is one 32-value sub-block, four 8-value groups. A
+        // group's value is `dl * (grid + delta)` with `delta = +-1/8`, so
+        // with `q = 8 * grid +- 1` and a scale of `dl / 8` it is an integer
+        // run like the others, and exactly the same product.
+        PackedWeightFormat::Iq1M => {
+            let (qs, rest) = block.split_at(32);
+            let (qh, scales) = rest.split_at(16);
+            let word = |i: usize| u16::from_le_bytes([scales[2 * i], scales[2 * i + 1]]);
+            let d_bits = (word(0) >> 12)
+                | ((word(1) >> 8) & 0x00f0)
+                | ((word(2) >> 4) & 0x0f00)
+                | (word(3) & 0xf000);
+            let d = f16_to_f32(d_bits);
+            let scale_word = word(run / 2) >> (6 * (run % 2));
+            for (p, scale) in out.scale.iter_mut().enumerate() {
+                *scale = d * f32::from(2 * ((scale_word >> (3 * p)) & 7) + 1) * 0.125;
+            }
+            let qs = &qs[4 * run..4 * run + 4];
+            let qh = &qh[2 * run..2 * run + 2];
+            for l in 0..4 {
+                let high = qh[l / 2] >> (4 * (l % 2));
+                let index = usize::from(qs[l]) | (usize::from(high & 7) << 8);
+                let delta: i8 = if high & 8 == 0 { 1 } else { -1 };
+                let grid = iq_grids::IQ1S_GRID[index];
+                for j in 0..8 {
+                    out.q[8 * l + j] = 8 * ((grid >> (8 * j)) as u8 as i8) + delta;
+                }
+            }
             out.min = [0.0, 0.0];
         }
         PackedWeightFormat::Iq3S => {
@@ -438,11 +480,11 @@ pub fn matmul_columns(
         ($($code:literal),*) => {
             match reader.code {
                 $($code => columns::<$code>(reader, activations, first, count, out),)*
-                _ => unreachable!("format codes are below 14"),
+                _ => unreachable!("format codes are below 16"),
             }
         };
     }
-    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 }
 
 /// [`matmul_columns`] for format code `F`.

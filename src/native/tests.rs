@@ -2991,6 +2991,133 @@ fn kernel_thread_failures(
     failures
 }
 
+/// A gated-delta mixer at the real Qwen3.8-Flash-Next export's dimensions
+/// (16 key heads and 48 value heads of 128, hidden 2560, a convolution of 4
+/// taps) on the export's own formats: `IQ4_XS` input and output projections, an
+/// `IQ3_S` gate, compact bf16 `a` and `b` projections.
+struct RealMixer {
+    attributes: BTreeMap<String, magnetar_core::operator::OperatorAttributeValue>,
+    packed_weights: [PackedWeight; 2],
+    out_projection: PackedWeight,
+    gates: [HostTensor; 2],
+    small: [HostTensor; 4],
+    states: [HostTensor; 2],
+    hidden: u64,
+}
+
+impl RealMixer {
+    fn new() -> Self {
+        use magnetar_core::operator::OperatorAttributeValue as Value;
+        let scaled = |tensor: HostTensor, shape: Vec<u64>, scale: f32| {
+            let data: Vec<f32> = tensor.data.iter().map(|value| value * scale).collect();
+            HostTensor::new(shape, data).unwrap()
+        };
+        let (key_heads, value_heads, key_dim, value_dim, conv_kernel, hidden) =
+            (16_u64, 48_u64, 128_u64, 128_u64, 4_u64, 2560_u64);
+        let channels = 2 * key_heads * key_dim + value_heads * value_dim;
+        let value_width = value_heads * value_dim;
+        let mut attributes = BTreeMap::new();
+        for (name, value) in [
+            ("key_heads", key_heads),
+            ("value_heads", value_heads),
+            ("key_dim", key_dim),
+            ("value_dim", value_dim),
+            ("conv_kernel", conv_kernel),
+        ] {
+            attributes.insert(name.to_string(), Value::Integer(value as i64));
+        }
+        attributes.insert("epsilon".into(), Value::Float(1e-6));
+        attributes.insert("output_gate_type".into(), Value::String("sigmoid".into()));
+        attributes.insert("value_head_order".into(), Value::String("tiled".into()));
+        Self {
+            attributes,
+            packed_weights: [
+                packed(PackedWeightFormat::Iq4Xs, channels, hidden, false, 901),
+                packed(PackedWeightFormat::Iq3S, value_width, hidden, false, 902),
+            ],
+            out_projection: packed(PackedWeightFormat::Iq4Xs, hidden, value_width, false, 903),
+            gates: [
+                scaled(
+                    bf16_values(value_heads, hidden, 904),
+                    vec![value_heads, hidden],
+                    0.125,
+                ),
+                scaled(
+                    bf16_values(value_heads, hidden, 905),
+                    vec![value_heads, hidden],
+                    0.125,
+                ),
+            ],
+            small: [
+                scaled(
+                    activations(channels, conv_kernel, 906),
+                    vec![channels, conv_kernel],
+                    0.5,
+                ),
+                scaled(activations(1, value_heads, 907), vec![value_heads], 0.5),
+                scaled(activations(1, value_heads, 908), vec![value_heads], 0.5),
+                scaled(activations(1, value_dim, 909), vec![value_dim], 0.2),
+            ],
+            states: [
+                scaled(
+                    activations(channels, conv_kernel, 910),
+                    vec![channels, conv_kernel],
+                    0.5,
+                ),
+                scaled(
+                    activations(value_heads, key_dim * value_dim, 911),
+                    vec![value_heads, key_dim, value_dim],
+                    0.2,
+                ),
+            ],
+            hidden,
+        }
+    }
+
+    /// An executor of `threads` threads holding the mixer's weights and
+    /// `tokens` tokens' inputs, with the invocation that runs it.
+    fn executor(&self, threads: usize, tokens: u64) -> (NativeCpuExecutor, KernelInvocation) {
+        let executor = NativeCpuExecutor::with_settings(true, true, threads);
+        let ids: Vec<TensorResourceId> = (0..13)
+            .map(|index| TensorResourceId::new(format!("mixer.{index}")))
+            .collect();
+        for (offset, weight) in self.packed_weights.iter().enumerate() {
+            executor
+                .write_packed_weight_tensor(ids[3 + offset].clone(), weight.clone())
+                .unwrap();
+        }
+        for (offset, gate) in self.gates.iter().enumerate() {
+            executor
+                .write_weight_tensor(ids[5 + offset].clone(), gate.clone())
+                .unwrap();
+        }
+        executor
+            .write_packed_weight_tensor(ids[11].clone(), self.out_projection.clone())
+            .unwrap();
+        let hidden_states = activations(tokens, self.hidden, 912 + tokens as u32);
+        let mask = HostTensor::new([tokens], vec![1.0; tokens as usize]).unwrap();
+        let plain = [
+            (0, &hidden_states),
+            (1, &self.states[0]),
+            (2, &self.states[1]),
+            (7, &self.small[0]),
+            (8, &self.small[1]),
+            (9, &self.small[2]),
+            (10, &self.small[3]),
+            (12, &mask),
+        ];
+        for (index, tensor) in plain {
+            executor
+                .reference()
+                .write_tensor(ids[index].clone(), tensor.clone());
+        }
+        let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+        let invocation = invocation_reading("gated-delta-mixer", &inputs)
+            .with_attributes(self.attributes.clone());
+        (executor, invocation)
+    }
+}
+
 /// The composed Kernels at the real Qwen3.8-Flash-Next export's dimensions
 /// give the same values whatever the thread count: the gated-delta mixer on
 /// the export's own formats (`IQ4_XS` input and output projections, `IQ3_S`
@@ -3010,104 +3137,14 @@ fn composed_kernels_at_the_real_exports_dimensions_do_not_depend_on_the_thread_c
     let mut failures = Vec::new();
 
     // The mixer: 16 key heads and 48 value heads of 128, hidden 2560.
-    let (key_heads, value_heads, key_dim, value_dim, conv_kernel, hidden) =
-        (16_u64, 48_u64, 128_u64, 128_u64, 4_u64, 2560_u64);
-    let channels = 2 * key_heads * key_dim + value_heads * value_dim;
-    let value_width = value_heads * value_dim;
-    let mut attributes = BTreeMap::new();
-    for (name, value) in [
-        ("key_heads", key_heads),
-        ("value_heads", value_heads),
-        ("key_dim", key_dim),
-        ("value_dim", value_dim),
-        ("conv_kernel", conv_kernel),
-    ] {
-        attributes.insert(name.to_string(), Value::Integer(value as i64));
-    }
-    attributes.insert("epsilon".into(), Value::Float(1e-6));
-    attributes.insert("output_gate_type".into(), Value::String("sigmoid".into()));
-    attributes.insert("value_head_order".into(), Value::String("tiled".into()));
-    let packed_weights = [
-        packed(PackedWeightFormat::Iq4Xs, channels, hidden, false, 901),
-        packed(PackedWeightFormat::Iq3S, value_width, hidden, false, 902),
-    ];
-    let out_projection = packed(PackedWeightFormat::Iq4Xs, hidden, value_width, false, 903);
-    let gates = [
-        scaled(
-            bf16_values(value_heads, hidden, 904),
-            vec![value_heads, hidden],
-            0.125,
-        ),
-        scaled(
-            bf16_values(value_heads, hidden, 905),
-            vec![value_heads, hidden],
-            0.125,
-        ),
-    ];
-    let small = [
-        scaled(
-            activations(channels, conv_kernel, 906),
-            vec![channels, conv_kernel],
-            0.5,
-        ),
-        scaled(activations(1, value_heads, 907), vec![value_heads], 0.5),
-        scaled(activations(1, value_heads, 908), vec![value_heads], 0.5),
-        scaled(activations(1, value_dim, 909), vec![value_dim], 0.2),
-    ];
-    let states = [
-        scaled(
-            activations(channels, conv_kernel, 910),
-            vec![channels, conv_kernel],
-            0.5,
-        ),
-        scaled(
-            activations(value_heads, key_dim * value_dim, 911),
-            vec![value_heads, key_dim, value_dim],
-            0.2,
-        ),
-    ];
+    let mixer = RealMixer::new();
+    let hidden = mixer.hidden;
     for tokens in [1_u64, 6] {
-        let hidden_states = activations(tokens, hidden, 912 + tokens as u32);
-        let mask = HostTensor::new([tokens], vec![1.0; tokens as usize]).unwrap();
         failures.extend(kernel_thread_failures(
             &format!("gated-delta-mixer, {tokens} token(s)"),
             &threads,
             |threads| {
-                let executor = NativeCpuExecutor::with_settings(true, true, threads);
-                let ids: Vec<TensorResourceId> = (0..13)
-                    .map(|index| TensorResourceId::new(format!("mixer.{index}")))
-                    .collect();
-                for (offset, weight) in packed_weights.iter().enumerate() {
-                    executor
-                        .write_packed_weight_tensor(ids[3 + offset].clone(), weight.clone())
-                        .unwrap();
-                }
-                for (offset, gate) in gates.iter().enumerate() {
-                    executor
-                        .write_weight_tensor(ids[5 + offset].clone(), gate.clone())
-                        .unwrap();
-                }
-                executor
-                    .write_packed_weight_tensor(ids[11].clone(), out_projection.clone())
-                    .unwrap();
-                let plain = [
-                    (0, &hidden_states),
-                    (1, &states[0]),
-                    (2, &states[1]),
-                    (7, &small[0]),
-                    (8, &small[1]),
-                    (9, &small[2]),
-                    (10, &small[3]),
-                    (12, &mask),
-                ];
-                for (index, tensor) in plain {
-                    executor
-                        .reference()
-                        .write_tensor(ids[index].clone(), tensor.clone());
-                }
-                let inputs: Vec<&TensorResourceId> = ids.iter().collect();
-                let invocation = invocation_reading("gated-delta-mixer", &inputs)
-                    .with_attributes(attributes.clone());
+                let (executor, invocation) = mixer.executor(threads, tokens);
                 executor
                     .state
                     .run_multi(executor.reference(), &invocation)

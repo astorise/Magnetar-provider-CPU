@@ -3,7 +3,7 @@
 use super::*;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
-const FORMATS: [PackedWeightFormat; 14] = [
+const FORMATS: [PackedWeightFormat; 16] = [
     PackedWeightFormat::Q8_0,
     PackedWeightFormat::Q4K,
     PackedWeightFormat::Q6K,
@@ -18,6 +18,8 @@ const FORMATS: [PackedWeightFormat; 14] = [
     PackedWeightFormat::Iq3S,
     PackedWeightFormat::Q5K,
     PackedWeightFormat::Q4_0,
+    PackedWeightFormat::Iq1M,
+    PackedWeightFormat::Q2_0,
 ];
 
 #[test]
@@ -90,6 +92,7 @@ fn half_offsets(format: PackedWeightFormat) -> &'static [usize] {
         PackedWeightFormat::Q6K => &[208],
         PackedWeightFormat::Q2K => &[80, 82],
         PackedWeightFormat::Q3K => &[108],
+        PackedWeightFormat::Iq1M => &[48],
         _ => &[0],
     }
 }
@@ -122,7 +125,19 @@ fn packed(
         for &at in half_offsets(format) {
             let exponent = 3 + (rng.next() % 5) as u16;
             let bits = (exponent << 10) | (rng.next() % 1024) as u16;
-            block[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+            if format == PackedWeightFormat::Iq1M {
+                // `IQ1_M`'s `f16` scale is the top nibbles of the four
+                // `u16` words at its end (`at` is the first word).
+                for word in 0..4 {
+                    let at = at + 2 * word;
+                    let word_bits = u16::from_le_bytes([block[at], block[at + 1]]);
+                    let nibble = (bits >> (4 * word)) & 0xF;
+                    block[at..at + 2]
+                        .copy_from_slice(&((word_bits & 0x0FFF) | (nibble << 12)).to_le_bytes());
+                }
+            } else {
+                block[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+            }
         }
         bytes.extend(block);
     }
@@ -2123,10 +2138,13 @@ fn gated_delta_mixer_reads_compact_weights() {
     for index in [3, 4, 11] {
         assert!(executor.is_compact(&ids[index]), "input {index} is compact");
     }
-    for gate in [None, Some("sigmoid")] {
+    for (gate, order) in [(None, None), (Some("sigmoid"), None), (None, Some("tiled"))] {
         let mut attributes = attributes.clone();
         if let Some(gate) = gate {
             attributes.insert("output_gate_type".into(), Value::String(gate.into()));
+        }
+        if let Some(order) = order {
+            attributes.insert("value_head_order".into(), Value::String(order.into()));
         }
         let config = gated_delta_mixer_from_attributes(&attributes).unwrap();
         let mut states = [
@@ -2169,7 +2187,7 @@ fn gated_delta_mixer_reads_compact_weights() {
                 assert_close(
                     actual,
                     expected,
-                    &format!("{gate:?} gate, {tokens} token(s), output {output}"),
+                    &format!("{gate:?} gate, {order:?} order, {tokens} token(s), output {output}"),
                 );
             }
             states = [expected[1].clone(), expected[2].clone()];

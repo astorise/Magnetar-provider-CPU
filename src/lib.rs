@@ -118,17 +118,18 @@ use magnetar_core::{
     operator::ATTENTION_TURBOQUANT_KV_FEATURE, operator::ATTENTION_VALUE_HEAD_DIMENSION_FEATURE,
     operator::ATTENTION_VALUE_HEAD_STRIDE_FEATURE, operator::CONCAT_HEADS_FEATURE,
     operator::ConcatAxis, operator::EMBEDDING_SCALE_FEATURE,
-    operator::GATED_DELTA_SIGMOID_GATE_FEATURE, operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
-    operator::KV_WRITE_TURBOQUANT_FEATURE, operator::MOE_EXPERTS_ACTIVATION_FEATURE,
-    operator::MOE_PER_EXPERT_SCALE_FEATURE, operator::MOE_RELU_SQUARED_FEATURE,
-    operator::MOE_SIGMOID_ROUTING_FEATURE, operator::NGRAM_EMBEDDING_GATHERED_ROWS_FEATURE,
-    operator::OperatorAttributeValue, operator::OperatorFamily, operator::OperatorId,
-    operator::OperatorSpec, operator::RMSNORM_PER_HEAD_FEATURE,
-    operator::RMSNORM_WEIGHT_OFFSET_FEATURE, operator::RMSNORM_WITHOUT_WEIGHT_FEATURE,
-    operator::ROPE_BANDED_FREQUENCY_SCALING_FEATURE, operator::ROPE_PARTIAL_ROTARY_FEATURE,
-    operator::ROPE_YARN_FREQUENCY_SCALING_FEATURE, operator::RopeBandedFrequencyScaling,
-    operator::RopeYarnFrequencyScaling, operator::SPLIT_PER_HEAD_FEATURE,
-    operator::TensorLayoutKind, operator::TensorRole, operator::concat_axis,
+    operator::GATED_DELTA_SIGMOID_GATE_FEATURE, operator::GATED_DELTA_TILED_VALUE_HEADS_FEATURE,
+    operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE, operator::KV_WRITE_TURBOQUANT_FEATURE,
+    operator::MOE_EXPERTS_ACTIVATION_FEATURE, operator::MOE_PER_EXPERT_SCALE_FEATURE,
+    operator::MOE_RELU_SQUARED_FEATURE, operator::MOE_SIGMOID_ROUTING_FEATURE,
+    operator::NGRAM_EMBEDDING_GATHERED_ROWS_FEATURE, operator::OperatorAttributeValue,
+    operator::OperatorFamily, operator::OperatorId, operator::OperatorSpec,
+    operator::RMSNORM_PER_HEAD_FEATURE, operator::RMSNORM_WEIGHT_OFFSET_FEATURE,
+    operator::RMSNORM_WITHOUT_WEIGHT_FEATURE, operator::ROPE_BANDED_FREQUENCY_SCALING_FEATURE,
+    operator::ROPE_PARTIAL_ROTARY_FEATURE, operator::ROPE_YARN_FREQUENCY_SCALING_FEATURE,
+    operator::RopeBandedFrequencyScaling, operator::RopeYarnFrequencyScaling,
+    operator::SPLIT_PER_HEAD_FEATURE, operator::TensorLayoutKind, operator::TensorRole,
+    operator::concat_axis,
 };
 use magnetar_graph::{
     memory::MemoryAllocationClass, memory::MemoryAllocationId, memory::MemoryAllocationOwner,
@@ -1522,11 +1523,15 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
             OperatorFamily::Attention,
         ),
         baseline_advertisement("mamba2-mixer", OperatorFamily::LinearAlgebra),
-        // Honours `output_gate_type` (Qwen4-Exp's sigmoid gate).
+        // Honours `output_gate_type` (Qwen4-Exp's sigmoid gate) and
+        // `value_head_order` (the llama.cpp export's tiled value heads).
         with_features(
             "gated-delta-mixer",
             OperatorFamily::LinearAlgebra,
-            &[GATED_DELTA_SIGMOID_GATE_FEATURE],
+            &[
+                GATED_DELTA_SIGMOID_GATE_FEATURE,
+                GATED_DELTA_TILED_VALUE_HEADS_FEATURE,
+            ],
         ),
         with_features("split", OperatorFamily::Tensor, &[SPLIT_PER_HEAD_FEATURE]),
         baseline_advertisement("gated-residual", OperatorFamily::LinearAlgebra),

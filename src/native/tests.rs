@@ -3227,7 +3227,172 @@ fn composed_kernels_at_the_real_exports_dimensions_do_not_depend_on_the_thread_c
             },
         ));
     }
+
+    // ngram-ple: hc 4 of 2560, the 2560-wide embeddings of the 16 hashed heads,
+    // key projection `[10240, 2560]` and value projection `[2560, 2560]` in bf16,
+    // a convolution of 4 taps at dilation 3.
+    let (stream, embed, kernel, dilation) = (hidden, 2560_u64, 4_u64, 3_u64);
+    let state_len = (kernel - 1) * dilation;
+    let ple_attributes = BTreeMap::from([
+        ("hc_count".to_string(), Value::Integer(hc as i64)),
+        ("epsilon".to_string(), Value::Float(1e-6)),
+        ("weight_offset".to_string(), Value::Float(1.0)),
+        ("conv_kernel".to_string(), Value::Integer(kernel as i64)),
+        ("conv_dilation".to_string(), Value::Integer(dilation as i64)),
+    ]);
+    let ple_projections = [
+        scaled(bf16_values(width, embed, 960), vec![width, embed], 0.0625),
+        scaled(bf16_values(stream, embed, 961), vec![stream, embed], 0.0625),
+    ];
+    let ple_norms = [
+        scaled(activations(1, width, 962), vec![width], 0.2),
+        scaled(activations(1, width, 963), vec![width], 0.2),
+        scaled(activations(1, width, 964), vec![width], 0.2),
+    ];
+    let ple_convolution = scaled(activations(width, kernel, 965), vec![width, kernel], 0.5);
+    let ple_history = scaled(
+        activations(width, state_len, 966),
+        vec![width, state_len],
+        0.5,
+    );
+    for tokens in [1_u64, 6] {
+        let residual = activations(tokens, width, 967 + tokens as u32);
+        let embeddings = activations(tokens, embed, 968 + tokens as u32);
+        failures.extend(kernel_thread_failures(
+            &format!("ngram-ple, {tokens} token(s)"),
+            &threads,
+            |threads| {
+                let executor = NativeCpuExecutor::with_settings(true, true, threads);
+                let ids: Vec<TensorResourceId> = (0..9)
+                    .map(|index| TensorResourceId::new(format!("ple.{index}")))
+                    .collect();
+                for (offset, weight) in ple_projections.iter().enumerate() {
+                    executor
+                        .write_weight_tensor(ids[2 + offset].clone(), weight.clone())
+                        .unwrap();
+                }
+                let plain = [
+                    (0, &residual),
+                    (1, &embeddings),
+                    (4, &ple_norms[0]),
+                    (5, &ple_norms[1]),
+                    (6, &ple_norms[2]),
+                    (7, &ple_convolution),
+                    (8, &ple_history),
+                ];
+                for (index, tensor) in plain {
+                    executor
+                        .reference()
+                        .write_tensor(ids[index].clone(), tensor.clone());
+                }
+                let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+                let invocation = invocation_reading("ngram-ple", &inputs)
+                    .with_attributes(ple_attributes.clone());
+                executor
+                    .state
+                    .run_multi(executor.reference(), &invocation)
+                    .expect("handled natively")
+                    .unwrap()
+            },
+        ));
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `ngram-ple` reads its key and value projections in place (the key one
+/// compact bf16, the value one f32: it is under the compact threshold) and
+/// matches the shared semantics on the same weights, for one token and
+/// several, expanding none of them.
+#[test]
+fn ngram_ple_reads_its_projections_in_place() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use operator_semantics::{NgramPle, ngram_ple};
+    let (hc, stream, embed, kernel, dilation) = (4_u64, 64_u64, 320_u64, 4_u64, 3_u64);
+    let width = hc * stream;
+    let config = NgramPle {
+        hc_count: hc as usize,
+        epsilon: 1e-6,
+        weight_offset: 1.0,
+        conv_kernel: kernel as usize,
+        conv_dilation: dilation as usize,
+    };
+    let state_len = (kernel - 1) * dilation;
+    let attributes = BTreeMap::from([
+        ("hc_count".to_string(), Value::Integer(hc as i64)),
+        ("epsilon".to_string(), Value::Float(1e-6)),
+        ("weight_offset".to_string(), Value::Float(1.0)),
+        ("conv_kernel".to_string(), Value::Integer(kernel as i64)),
+        ("conv_dilation".to_string(), Value::Integer(dilation as i64)),
+    ]);
+    let scaled = |tensor: HostTensor, shape: Vec<u64>, scale: f32| {
+        let data: Vec<f32> = tensor.data.iter().map(|value| value * scale).collect();
+        HostTensor::new(shape, data).unwrap()
+    };
+    let key_projection = scaled(bf16_values(width, embed, 601), vec![width, embed], 0.125);
+    let value_projection = scaled(bf16_values(stream, embed, 602), vec![stream, embed], 0.125);
+    let norm = |seed: u32| scaled(activations(1, width, seed), vec![width], 0.2);
+    let norms = [norm(603), norm(604), norm(605)];
+    let convolution = scaled(activations(width, kernel, 606), vec![width, kernel], 0.5);
+    let executor = NativeCpuExecutor::with_settings(true, false, 3);
+    let ids: Vec<TensorResourceId> = (0..9)
+        .map(|index| TensorResourceId::new(format!("ple.{index}")))
+        .collect();
+    executor
+        .write_weight_tensor(ids[2].clone(), key_projection.clone())
+        .unwrap();
+    executor
+        .write_weight_tensor(ids[3].clone(), value_projection.clone())
+        .unwrap();
+    assert!(
+        executor.is_compact(&ids[2]),
+        "the key projection is compact"
+    );
+    assert!(
+        !executor.is_compact(&ids[3]),
+        "the value projection stays f32"
+    );
+    let mut history = scaled(
+        activations(width, state_len, 607),
+        vec![width, state_len],
+        0.5,
+    );
+    for tokens in [3_u64, 1] {
+        let hidden = activations(tokens, width, 610 + tokens as u32);
+        let embeddings = activations(tokens, embed, 620 + tokens as u32);
+        let mut host = vec![
+            hidden,
+            embeddings,
+            key_projection.clone(),
+            value_projection.clone(),
+        ];
+        host.extend(norms.iter().cloned());
+        host.push(convolution.clone());
+        host.push(history.clone());
+        for index in [0, 1, 4, 5, 6, 7, 8] {
+            executor
+                .reference()
+                .write_tensor(ids[index].clone(), host[index].clone());
+        }
+        let expected = ngram_ple(&host, config).unwrap();
+        let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+        let invocation =
+            invocation_reading("ngram-ple", &inputs).with_attributes(attributes.clone());
+        let actual = executor
+            .state
+            .run_multi(executor.reference(), &invocation)
+            .expect("handled natively")
+            .unwrap();
+        assert_eq!(actual.len(), 2);
+        for (output, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_close(
+                actual,
+                expected,
+                &format!("{tokens} token(s), output {output}"),
+            );
+        }
+        history = expected[1].clone();
+    }
+    assert_eq!(executor.state.materialized.lock().unwrap().0, 0);
 }
 
 /// A profiled executor reports each Kernel's invocations and seconds, longest

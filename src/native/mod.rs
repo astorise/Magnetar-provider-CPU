@@ -1667,6 +1667,55 @@ impl NativeState {
         })())
     }
 
+    /// `ngram-ple` (Qwen4-Exp's per-layer n-gram embedding,
+    /// `support-qwen38-flash-next`): its key `[hc * H, E]` and value `[H, E]`
+    /// projections of the embeddings as this Provider's dense matmuls,
+    /// reading the weights in place across the pool, everything else (the
+    /// norms, the gate and the convolution over its history) as the shared
+    /// semantics compute it (`ngram_ple_from_projections`). The Reference
+    /// kernel expanded both projections to f32 and multiplied them on one
+    /// thread: 192 ms a call on the real export's `[10240, 2560]` key
+    /// projection.
+    fn ngram_ple(
+        &self,
+        executor: &ReferenceCpuExecutor,
+        invocation: &KernelInvocation,
+    ) -> Option<Result<Vec<HostTensor>, KernelError>> {
+        if cfg!(target_arch = "wasm32") || invocation.inputs.len() != 9 {
+            return None;
+        }
+        let id = |index: usize| &invocation.inputs[index].resource.id;
+        Some((|| {
+            let config = operator_semantics::ngram_ple_from_attributes(&invocation.attributes)
+                .map_err(KernelError::from)?;
+            let shape_error = || KernelError::KernelExecutionFailed {
+                reason: "ngram-ple projection weight does not match the embeddings".into(),
+            };
+            let hidden = executor.input_tensor(invocation, 0)?;
+            let embeddings = executor.input_tensor(invocation, 1)?;
+            let key = self
+                .project(executor, &embeddings, id(2))
+                .ok_or_else(shape_error)??;
+            let value = self
+                .project(executor, &embeddings, id(3))
+                .ok_or_else(shape_error)??;
+            let norms = [4, 5, 6].map(|index| executor.input_tensor(invocation, index));
+            let [norm_key, norm_query, norm_conv] = norms;
+            let convolution = executor.input_tensor(invocation, 7)?;
+            let history = executor.input_tensor(invocation, 8)?;
+            let outputs = operator_semantics::ngram_ple_from_projections(
+                &hidden,
+                [&key.data, &value.data],
+                [&norm_key?, &norm_query?, &norm_conv?],
+                &convolution,
+                &history,
+                config,
+            )
+            .map_err(KernelError::from)?;
+            Ok(outputs.into())
+        })())
+    }
+
     /// `gated-delta-mixer` (`support-qwen38-flash-next`): the four input
     /// projections and the output projection as this Provider's dense
     /// matmuls (packed or compact weights read in place, across the pool),
@@ -1762,6 +1811,7 @@ impl PackedWeights for NativeState {
         match invocation.kernel.name.as_str() {
             "gated-delta-mixer" => self.gated_delta_mixer(executor, invocation),
             "gated-residual" => self.gated_residual(executor, invocation),
+            "ngram-ple" => self.ngram_ple(executor, invocation),
             _ => None,
         }
     }

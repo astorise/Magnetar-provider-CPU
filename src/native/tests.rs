@@ -2806,6 +2806,430 @@ fn another_reader_of_an_expert_table_gets_the_whole_table() {
     assert_eq!(executor.state.materialized.lock().unwrap().0, 1);
 }
 
+/// The largest difference of two same-shaped tensors, against the larger
+/// of their largest magnitudes (1 at least): how far apart two runs of the
+/// same product are.
+fn relative_difference(a: &HostTensor, b: &HostTensor) -> f32 {
+    assert_eq!(a.shape, b.shape);
+    let scale = a
+        .data
+        .iter()
+        .chain(&b.data)
+        .fold(1.0_f32, |max, x| max.max(x.abs()));
+    a.data
+        .iter()
+        .zip(&b.data)
+        .fold(0.0_f32, |max, (x, y)| max.max((x - y).abs()))
+        / scale
+}
+
+/// Every way a packed product's values differ between thread counts, for
+/// weights `[n, k]` (and `[k, n]` stored input-major, where `n` is a whole
+/// number of blocks of every format) with `m` activation rows: the products
+/// split their output columns over the pool, and where they split them must
+/// not show in the values.
+fn packed_thread_failures(k: u64, widths: &[u64], rows: &[u64], threads: &[usize]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for int8 in [false, true] {
+        for format in FORMATS {
+            for &n in widths {
+                let weight = packed(format, n, k, false, 701);
+                let input_major = (n % 256 == 0).then(|| packed(format, k, n, true, 702));
+                for &m in rows {
+                    let a = activations(m, k, 703 + m as u32);
+                    let outputs: Vec<(usize, HostTensor, Option<HostTensor>)> = threads
+                        .iter()
+                        .map(|&threads| {
+                            let state = state(int8, threads);
+                            (
+                                threads,
+                                state.packed_matmul(&a, &weight).unwrap(),
+                                input_major
+                                    .as_ref()
+                                    .map(|weight| state.packed_axpy(&a, weight).unwrap()),
+                            )
+                        })
+                        .collect();
+                    let (_, matmul_one, axpy_one) = &outputs[0];
+                    for (threads, matmul, axpy) in &outputs[1..] {
+                        let mut kinds = vec![("matmul", relative_difference(matmul_one, matmul))];
+                        if let (Some(one), Some(many)) = (axpy_one, axpy) {
+                            kinds.push(("axpy", relative_difference(one, many)));
+                        }
+                        for (kind, difference) in kinds {
+                            if difference > 1e-5 {
+                                failures.push(format!(
+                                    "{format:?} {kind} int8 {int8} n {n} m {m}: {threads} threads \
+                                     differ from {} by {difference:.2e}",
+                                    outputs[0].0
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    failures
+}
+
+/// A small version of the differential test below, for every run.
+#[test]
+fn packed_products_do_not_depend_on_the_thread_count() {
+    let failures = packed_thread_failures(1024, &[48, 640, 1024], &[1, 6], &[1, 2, 3, 5]);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The packed products at the shapes of the real Qwen3.8-Flash-Next export
+/// (`[640, 2560]` experts, `[10240, 2560]` mixer input, 48-row gates): the
+/// real export's logits moved by 1 % between 3 and 1 threads. Slow in a debug
+/// build; run with `--release -- --ignored`.
+#[test]
+#[ignore = "slow at the real shapes; run with --release"]
+fn packed_products_at_the_real_exports_shapes_do_not_depend_on_the_thread_count() {
+    let failures = packed_thread_failures(2560, &[48, 640, 10240], &[1, 6, 17], &[1, 2, 3, 5, 8]);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every way a dense product (bf16 compact and f32 weights, used transposed
+/// or not) differs between thread counts: `shapes` are `(m, k, n)`.
+fn dense_thread_failures(shapes: &[(u64, u64, u64)], threads: &[usize]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for &(m, k, n) in shapes {
+        for transpose_b in [false, true] {
+            let a = activations(m, k, 801 + m as u32);
+            let shape = if transpose_b { [n, k] } else { [k, n] };
+            let b = bf16_values(shape[0], shape[1], 803 + n as u32);
+            let bits: Vec<u16> = b.data.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            for (kind, values) in [
+                ("f32", dense::Values::F32(&b.data)),
+                ("bf16", dense::Values::Bf16(&bits)),
+            ] {
+                let run = |threads: usize| {
+                    state(false, threads)
+                        .dense_product(
+                            &a,
+                            values,
+                            [shape[0] as usize, shape[1] as usize],
+                            transpose_b,
+                        )
+                        .expect("handled natively")
+                        .unwrap()
+                };
+                let first = run(threads[0]);
+                for &other in &threads[1..] {
+                    let difference = relative_difference(&first, &run(other));
+                    if difference > 1e-5 {
+                        failures.push(format!(
+                            "{kind} {m}x{k}x{n} transposed {transpose_b}: {other} threads differ \
+                             from {} by {difference:.2e}",
+                            threads[0]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    failures
+}
+
+/// A small version of the differential test below, for every run.
+#[test]
+fn dense_products_do_not_depend_on_the_thread_count() {
+    let failures = dense_thread_failures(
+        &[(1, 512, 320), (6, 512, 48), (1, 320, 512), (17, 256, 1024)],
+        &[1, 2, 3, 5],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The dense products at the real Qwen3.8-Flash-Next export's shapes: the
+/// residual streams' mixers (`[320, 10240]`, `[10240, 320]`, `[4, 10240]`),
+/// the gates (`[48, 2560]`, the router `[512, 2560]`), the n-gram embedding's
+/// `[10240, 2560]` and the mixer's `[2560, 6144]`. Run with `--release`.
+#[test]
+#[ignore = "slow at the real shapes; run with --release"]
+fn dense_products_at_the_real_exports_shapes_do_not_depend_on_the_thread_count() {
+    let shapes: Vec<(u64, u64, u64)> = [
+        (320_u64, 10240_u64),
+        (10240, 320),
+        (4, 10240),
+        (48, 2560),
+        (512, 2560),
+        (10240, 2560),
+        (2560, 2560),
+        (2560, 6144),
+    ]
+    .into_iter()
+    .flat_map(|(out, input)| [1_u64, 6, 17].map(|m| (m, input, out)))
+    .collect();
+    let failures = dense_thread_failures(&shapes, &[1, 2, 3, 5, 8]);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The ways a Kernel's outputs differ between thread counts: `run` computes
+/// them on an executor of that many threads, and every count is compared with
+/// the first.
+fn kernel_thread_failures(
+    label: &str,
+    threads: &[usize],
+    run: impl Fn(usize) -> Vec<HostTensor>,
+) -> Vec<String> {
+    let runs: Vec<(usize, Vec<HostTensor>)> = threads.iter().map(|&t| (t, run(t))).collect();
+    let mut failures = Vec::new();
+    for (other, outputs) in &runs[1..] {
+        for (index, (one, many)) in runs[0].1.iter().zip(outputs).enumerate() {
+            let difference = relative_difference(one, many);
+            if difference > 1e-5 {
+                failures.push(format!(
+                    "{label}, output {index}: {other} threads differ from {} by {difference:.2e}",
+                    runs[0].0
+                ));
+            }
+        }
+    }
+    failures
+}
+
+/// The composed Kernels at the real Qwen3.8-Flash-Next export's dimensions
+/// give the same values whatever the thread count: the gated-delta mixer on
+/// the export's own formats (`IQ4_XS` input and output projections, `IQ3_S`
+/// gate, compact BF16 gates), gated-residual on its BF16 weights, and
+/// `moe-experts` over tables of `IQ2_S` and `Q2_0` experts (32 of the real
+/// 512). Run with `--release`.
+#[test]
+#[ignore = "slow at the real shapes; run with --release"]
+fn composed_kernels_at_the_real_exports_dimensions_do_not_depend_on_the_thread_count() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use magnetar_provider_api::{ExpertTable, ProviderExecutionApi};
+    let scaled = |tensor: HostTensor, shape: Vec<u64>, scale: f32| {
+        let data: Vec<f32> = tensor.data.iter().map(|value| value * scale).collect();
+        HostTensor::new(shape, data).unwrap()
+    };
+    let threads = [1_usize, 2, 3, 5];
+    let mut failures = Vec::new();
+
+    // The mixer: 16 key heads and 48 value heads of 128, hidden 2560.
+    let (key_heads, value_heads, key_dim, value_dim, conv_kernel, hidden) =
+        (16_u64, 48_u64, 128_u64, 128_u64, 4_u64, 2560_u64);
+    let channels = 2 * key_heads * key_dim + value_heads * value_dim;
+    let value_width = value_heads * value_dim;
+    let mut attributes = BTreeMap::new();
+    for (name, value) in [
+        ("key_heads", key_heads),
+        ("value_heads", value_heads),
+        ("key_dim", key_dim),
+        ("value_dim", value_dim),
+        ("conv_kernel", conv_kernel),
+    ] {
+        attributes.insert(name.to_string(), Value::Integer(value as i64));
+    }
+    attributes.insert("epsilon".into(), Value::Float(1e-6));
+    attributes.insert("output_gate_type".into(), Value::String("sigmoid".into()));
+    attributes.insert("value_head_order".into(), Value::String("tiled".into()));
+    let packed_weights = [
+        packed(PackedWeightFormat::Iq4Xs, channels, hidden, false, 901),
+        packed(PackedWeightFormat::Iq3S, value_width, hidden, false, 902),
+    ];
+    let out_projection = packed(PackedWeightFormat::Iq4Xs, hidden, value_width, false, 903);
+    let gates = [
+        scaled(
+            bf16_values(value_heads, hidden, 904),
+            vec![value_heads, hidden],
+            0.125,
+        ),
+        scaled(
+            bf16_values(value_heads, hidden, 905),
+            vec![value_heads, hidden],
+            0.125,
+        ),
+    ];
+    let small = [
+        scaled(
+            activations(channels, conv_kernel, 906),
+            vec![channels, conv_kernel],
+            0.5,
+        ),
+        scaled(activations(1, value_heads, 907), vec![value_heads], 0.5),
+        scaled(activations(1, value_heads, 908), vec![value_heads], 0.5),
+        scaled(activations(1, value_dim, 909), vec![value_dim], 0.2),
+    ];
+    let states = [
+        scaled(
+            activations(channels, conv_kernel, 910),
+            vec![channels, conv_kernel],
+            0.5,
+        ),
+        scaled(
+            activations(value_heads, key_dim * value_dim, 911),
+            vec![value_heads, key_dim, value_dim],
+            0.2,
+        ),
+    ];
+    for tokens in [1_u64, 6] {
+        let hidden_states = activations(tokens, hidden, 912 + tokens as u32);
+        let mask = HostTensor::new([tokens], vec![1.0; tokens as usize]).unwrap();
+        failures.extend(kernel_thread_failures(
+            &format!("gated-delta-mixer, {tokens} token(s)"),
+            &threads,
+            |threads| {
+                let executor = NativeCpuExecutor::with_settings(true, true, threads);
+                let ids: Vec<TensorResourceId> = (0..13)
+                    .map(|index| TensorResourceId::new(format!("mixer.{index}")))
+                    .collect();
+                for (offset, weight) in packed_weights.iter().enumerate() {
+                    executor
+                        .write_packed_weight_tensor(ids[3 + offset].clone(), weight.clone())
+                        .unwrap();
+                }
+                for (offset, gate) in gates.iter().enumerate() {
+                    executor
+                        .write_weight_tensor(ids[5 + offset].clone(), gate.clone())
+                        .unwrap();
+                }
+                executor
+                    .write_packed_weight_tensor(ids[11].clone(), out_projection.clone())
+                    .unwrap();
+                let plain = [
+                    (0, &hidden_states),
+                    (1, &states[0]),
+                    (2, &states[1]),
+                    (7, &small[0]),
+                    (8, &small[1]),
+                    (9, &small[2]),
+                    (10, &small[3]),
+                    (12, &mask),
+                ];
+                for (index, tensor) in plain {
+                    executor
+                        .reference()
+                        .write_tensor(ids[index].clone(), tensor.clone());
+                }
+                let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+                let invocation = invocation_reading("gated-delta-mixer", &inputs)
+                    .with_attributes(attributes.clone());
+                executor
+                    .state
+                    .run_multi(executor.reference(), &invocation)
+                    .expect("handled natively")
+                    .unwrap()
+            },
+        ));
+    }
+
+    // gated-residual: four streams of 2560, down `[320, 10240]`, up
+    // `[10240, 320]` and the injection `[4, 10240]`.
+    let (hc, rank) = (4_u64, 320_u64);
+    let width = hc * hidden;
+    let residual_attributes = BTreeMap::from([
+        ("hc_count".to_string(), Value::Integer(hc as i64)),
+        ("epsilon".to_string(), Value::Float(1e-6)),
+        ("weight_offset".to_string(), Value::Float(1.0)),
+    ]);
+    let projections = [
+        scaled(bf16_values(rank, width, 920), vec![rank, width], 0.0625),
+        scaled(bf16_values(width, rank, 921), vec![width, rank], 0.0625),
+        scaled(bf16_values(hc, width, 922), vec![hc, width], 0.0625),
+    ];
+    let norm = scaled(activations(1, width, 923), vec![width], 0.2);
+    for tokens in [1_u64, 6] {
+        let residual = activations(tokens, width, 924 + tokens as u32);
+        failures.extend(kernel_thread_failures(
+            &format!("gated-residual, {tokens} token(s)"),
+            &threads,
+            |threads| {
+                let executor = NativeCpuExecutor::with_settings(true, true, threads);
+                let ids: Vec<TensorResourceId> = (0..5)
+                    .map(|index| TensorResourceId::new(format!("residual.{index}")))
+                    .collect();
+                for (index, tensor) in [(0, &residual), (1, &norm)] {
+                    executor
+                        .reference()
+                        .write_tensor(ids[index].clone(), tensor.clone());
+                }
+                for (offset, weight) in projections.iter().enumerate() {
+                    executor
+                        .write_weight_tensor(ids[2 + offset].clone(), weight.clone())
+                        .unwrap();
+                }
+                let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+                let invocation = invocation_reading("gated-residual", &inputs)
+                    .with_attributes(residual_attributes.clone());
+                executor
+                    .state
+                    .run_multi(executor.reference(), &invocation)
+                    .expect("handled natively")
+                    .unwrap()
+            },
+        ));
+    }
+
+    // moe-experts: 32 experts (top 10) of 640, gate and up `IQ2_S`, down
+    // `Q2_0`, read from tables.
+    let (experts, top_k, intermediate) = (32_u64, 10_u64, 640_u64);
+    let tables = [
+        (PackedWeightFormat::Iq2S, intermediate, hidden, 930),
+        (PackedWeightFormat::Iq2S, intermediate, hidden, 931),
+        (PackedWeightFormat::Q2_0, hidden, intermediate, 932),
+    ]
+    .map(|(format, rows, cols, seed)| {
+        let weight = packed(format, experts * rows, cols, true, seed);
+        (format, rows, weight)
+    });
+    let expert_attributes = BTreeMap::from([
+        ("experts".to_string(), Value::Integer(experts as i64)),
+        ("top_k".to_string(), Value::Integer(top_k as i64)),
+        ("normalize_top_k".to_string(), Value::Boolean(true)),
+    ]);
+    for tokens in [1_u64, 6] {
+        let hidden_states = activations(tokens, hidden, 940 + tokens as u32);
+        let logits = scaled(
+            activations(tokens, experts, 950 + tokens as u32),
+            vec![tokens, experts],
+            3.0,
+        );
+        failures.extend(kernel_thread_failures(
+            &format!("moe-experts over tables, {tokens} token(s)"),
+            &threads,
+            |threads| {
+                let executor = NativeCpuExecutor::with_settings(true, true, threads);
+                let ids: Vec<TensorResourceId> = (0..5)
+                    .map(|index| TensorResourceId::new(format!("moe.{index}")))
+                    .collect();
+                for (offset, (format, rows, weight)) in tables.iter().enumerate() {
+                    let memory = Arc::new(MemoryExperts {
+                        bytes: weight.bytes().to_vec(),
+                        reads: Mutex::new(Vec::new()),
+                        hints: Mutex::new(Vec::new()),
+                    });
+                    let table =
+                        ExpertTable::new(memory, *format, experts, *rows, weight.stored_cols())
+                            .unwrap();
+                    executor
+                        .write_expert_table(ids[2 + offset].clone(), table)
+                        .unwrap();
+                }
+                for (index, tensor) in [(0, &hidden_states), (1, &logits)] {
+                    executor
+                        .reference()
+                        .write_tensor(ids[index].clone(), tensor.clone());
+                }
+                let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+                let invocation = invocation_reading("moe-experts", &inputs)
+                    .with_attributes(expert_attributes.clone());
+                vec![
+                    executor
+                        .state
+                        .run(executor.reference(), &invocation)
+                        .expect("handled natively")
+                        .unwrap(),
+                ]
+            },
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A profiled executor reports each Kernel's invocations and seconds, longest
 /// first, and starts afresh after the report.
 #[test]

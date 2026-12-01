@@ -1723,8 +1723,12 @@ impl NativeState {
             ];
             let weights = [7, 8, 9, 10].map(|index| executor.input_tensor(invocation, index));
             let [convolution, a_log, dt_bias, norm] = weights;
+            // The recurrence's 48 value heads share no state: the pool runs
+            // them side by side (what a decode step spent half its time on,
+            // on one thread), with the sequential values bit for bit.
+            let pool = self.pool_for(tokens as usize);
             let [normalized, convolution_state, recurrent_state] =
-                operator_semantics::gated_delta_mixer_from_projections(
+                operator_semantics::gated_delta_mixer_from_projections_across(
                     [
                         &projections[0],
                         &projections[1],
@@ -1735,6 +1739,7 @@ impl NativeState {
                     [&states[0], &states[1]],
                     [&convolution?, &a_log?, &dt_bias?, &norm?],
                     config,
+                    &|tasks, task| pool.run(tasks, task),
                 )
                 .map_err(KernelError::from)?;
             let output = self

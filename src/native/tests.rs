@@ -2991,6 +2991,133 @@ fn kernel_thread_failures(
     failures
 }
 
+/// A gated-delta mixer at the real Qwen3.8-Flash-Next export's dimensions
+/// (16 key heads and 48 value heads of 128, hidden 2560, a convolution of 4
+/// taps) on the export's own formats: `IQ4_XS` input and output projections, an
+/// `IQ3_S` gate, compact bf16 `a` and `b` projections.
+struct RealMixer {
+    attributes: BTreeMap<String, magnetar_core::operator::OperatorAttributeValue>,
+    packed_weights: [PackedWeight; 2],
+    out_projection: PackedWeight,
+    gates: [HostTensor; 2],
+    small: [HostTensor; 4],
+    states: [HostTensor; 2],
+    hidden: u64,
+}
+
+impl RealMixer {
+    fn new() -> Self {
+        use magnetar_core::operator::OperatorAttributeValue as Value;
+        let scaled = |tensor: HostTensor, shape: Vec<u64>, scale: f32| {
+            let data: Vec<f32> = tensor.data.iter().map(|value| value * scale).collect();
+            HostTensor::new(shape, data).unwrap()
+        };
+        let (key_heads, value_heads, key_dim, value_dim, conv_kernel, hidden) =
+            (16_u64, 48_u64, 128_u64, 128_u64, 4_u64, 2560_u64);
+        let channels = 2 * key_heads * key_dim + value_heads * value_dim;
+        let value_width = value_heads * value_dim;
+        let mut attributes = BTreeMap::new();
+        for (name, value) in [
+            ("key_heads", key_heads),
+            ("value_heads", value_heads),
+            ("key_dim", key_dim),
+            ("value_dim", value_dim),
+            ("conv_kernel", conv_kernel),
+        ] {
+            attributes.insert(name.to_string(), Value::Integer(value as i64));
+        }
+        attributes.insert("epsilon".into(), Value::Float(1e-6));
+        attributes.insert("output_gate_type".into(), Value::String("sigmoid".into()));
+        attributes.insert("value_head_order".into(), Value::String("tiled".into()));
+        Self {
+            attributes,
+            packed_weights: [
+                packed(PackedWeightFormat::Iq4Xs, channels, hidden, false, 901),
+                packed(PackedWeightFormat::Iq3S, value_width, hidden, false, 902),
+            ],
+            out_projection: packed(PackedWeightFormat::Iq4Xs, hidden, value_width, false, 903),
+            gates: [
+                scaled(
+                    bf16_values(value_heads, hidden, 904),
+                    vec![value_heads, hidden],
+                    0.125,
+                ),
+                scaled(
+                    bf16_values(value_heads, hidden, 905),
+                    vec![value_heads, hidden],
+                    0.125,
+                ),
+            ],
+            small: [
+                scaled(
+                    activations(channels, conv_kernel, 906),
+                    vec![channels, conv_kernel],
+                    0.5,
+                ),
+                scaled(activations(1, value_heads, 907), vec![value_heads], 0.5),
+                scaled(activations(1, value_heads, 908), vec![value_heads], 0.5),
+                scaled(activations(1, value_dim, 909), vec![value_dim], 0.2),
+            ],
+            states: [
+                scaled(
+                    activations(channels, conv_kernel, 910),
+                    vec![channels, conv_kernel],
+                    0.5,
+                ),
+                scaled(
+                    activations(value_heads, key_dim * value_dim, 911),
+                    vec![value_heads, key_dim, value_dim],
+                    0.2,
+                ),
+            ],
+            hidden,
+        }
+    }
+
+    /// An executor of `threads` threads holding the mixer's weights and
+    /// `tokens` tokens' inputs, with the invocation that runs it.
+    fn executor(&self, threads: usize, tokens: u64) -> (NativeCpuExecutor, KernelInvocation) {
+        let executor = NativeCpuExecutor::with_settings(true, true, threads);
+        let ids: Vec<TensorResourceId> = (0..13)
+            .map(|index| TensorResourceId::new(format!("mixer.{index}")))
+            .collect();
+        for (offset, weight) in self.packed_weights.iter().enumerate() {
+            executor
+                .write_packed_weight_tensor(ids[3 + offset].clone(), weight.clone())
+                .unwrap();
+        }
+        for (offset, gate) in self.gates.iter().enumerate() {
+            executor
+                .write_weight_tensor(ids[5 + offset].clone(), gate.clone())
+                .unwrap();
+        }
+        executor
+            .write_packed_weight_tensor(ids[11].clone(), self.out_projection.clone())
+            .unwrap();
+        let hidden_states = activations(tokens, self.hidden, 912 + tokens as u32);
+        let mask = HostTensor::new([tokens], vec![1.0; tokens as usize]).unwrap();
+        let plain = [
+            (0, &hidden_states),
+            (1, &self.states[0]),
+            (2, &self.states[1]),
+            (7, &self.small[0]),
+            (8, &self.small[1]),
+            (9, &self.small[2]),
+            (10, &self.small[3]),
+            (12, &mask),
+        ];
+        for (index, tensor) in plain {
+            executor
+                .reference()
+                .write_tensor(ids[index].clone(), tensor.clone());
+        }
+        let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+        let invocation = invocation_reading("gated-delta-mixer", &inputs)
+            .with_attributes(self.attributes.clone());
+        (executor, invocation)
+    }
+}
+
 /// The composed Kernels at the real Qwen3.8-Flash-Next export's dimensions
 /// give the same values whatever the thread count: the gated-delta mixer on
 /// the export's own formats (`IQ4_XS` input and output projections, `IQ3_S`
@@ -3010,104 +3137,14 @@ fn composed_kernels_at_the_real_exports_dimensions_do_not_depend_on_the_thread_c
     let mut failures = Vec::new();
 
     // The mixer: 16 key heads and 48 value heads of 128, hidden 2560.
-    let (key_heads, value_heads, key_dim, value_dim, conv_kernel, hidden) =
-        (16_u64, 48_u64, 128_u64, 128_u64, 4_u64, 2560_u64);
-    let channels = 2 * key_heads * key_dim + value_heads * value_dim;
-    let value_width = value_heads * value_dim;
-    let mut attributes = BTreeMap::new();
-    for (name, value) in [
-        ("key_heads", key_heads),
-        ("value_heads", value_heads),
-        ("key_dim", key_dim),
-        ("value_dim", value_dim),
-        ("conv_kernel", conv_kernel),
-    ] {
-        attributes.insert(name.to_string(), Value::Integer(value as i64));
-    }
-    attributes.insert("epsilon".into(), Value::Float(1e-6));
-    attributes.insert("output_gate_type".into(), Value::String("sigmoid".into()));
-    attributes.insert("value_head_order".into(), Value::String("tiled".into()));
-    let packed_weights = [
-        packed(PackedWeightFormat::Iq4Xs, channels, hidden, false, 901),
-        packed(PackedWeightFormat::Iq3S, value_width, hidden, false, 902),
-    ];
-    let out_projection = packed(PackedWeightFormat::Iq4Xs, hidden, value_width, false, 903);
-    let gates = [
-        scaled(
-            bf16_values(value_heads, hidden, 904),
-            vec![value_heads, hidden],
-            0.125,
-        ),
-        scaled(
-            bf16_values(value_heads, hidden, 905),
-            vec![value_heads, hidden],
-            0.125,
-        ),
-    ];
-    let small = [
-        scaled(
-            activations(channels, conv_kernel, 906),
-            vec![channels, conv_kernel],
-            0.5,
-        ),
-        scaled(activations(1, value_heads, 907), vec![value_heads], 0.5),
-        scaled(activations(1, value_heads, 908), vec![value_heads], 0.5),
-        scaled(activations(1, value_dim, 909), vec![value_dim], 0.2),
-    ];
-    let states = [
-        scaled(
-            activations(channels, conv_kernel, 910),
-            vec![channels, conv_kernel],
-            0.5,
-        ),
-        scaled(
-            activations(value_heads, key_dim * value_dim, 911),
-            vec![value_heads, key_dim, value_dim],
-            0.2,
-        ),
-    ];
+    let mixer = RealMixer::new();
+    let hidden = mixer.hidden;
     for tokens in [1_u64, 6] {
-        let hidden_states = activations(tokens, hidden, 912 + tokens as u32);
-        let mask = HostTensor::new([tokens], vec![1.0; tokens as usize]).unwrap();
         failures.extend(kernel_thread_failures(
             &format!("gated-delta-mixer, {tokens} token(s)"),
             &threads,
             |threads| {
-                let executor = NativeCpuExecutor::with_settings(true, true, threads);
-                let ids: Vec<TensorResourceId> = (0..13)
-                    .map(|index| TensorResourceId::new(format!("mixer.{index}")))
-                    .collect();
-                for (offset, weight) in packed_weights.iter().enumerate() {
-                    executor
-                        .write_packed_weight_tensor(ids[3 + offset].clone(), weight.clone())
-                        .unwrap();
-                }
-                for (offset, gate) in gates.iter().enumerate() {
-                    executor
-                        .write_weight_tensor(ids[5 + offset].clone(), gate.clone())
-                        .unwrap();
-                }
-                executor
-                    .write_packed_weight_tensor(ids[11].clone(), out_projection.clone())
-                    .unwrap();
-                let plain = [
-                    (0, &hidden_states),
-                    (1, &states[0]),
-                    (2, &states[1]),
-                    (7, &small[0]),
-                    (8, &small[1]),
-                    (9, &small[2]),
-                    (10, &small[3]),
-                    (12, &mask),
-                ];
-                for (index, tensor) in plain {
-                    executor
-                        .reference()
-                        .write_tensor(ids[index].clone(), tensor.clone());
-                }
-                let inputs: Vec<&TensorResourceId> = ids.iter().collect();
-                let invocation = invocation_reading("gated-delta-mixer", &inputs)
-                    .with_attributes(attributes.clone());
+                let (executor, invocation) = mixer.executor(threads, tokens);
                 executor
                     .state
                     .run_multi(executor.reference(), &invocation)
@@ -3227,7 +3264,172 @@ fn composed_kernels_at_the_real_exports_dimensions_do_not_depend_on_the_thread_c
             },
         ));
     }
+
+    // ngram-ple: hc 4 of 2560, the 2560-wide embeddings of the 16 hashed heads,
+    // key projection `[10240, 2560]` and value projection `[2560, 2560]` in bf16,
+    // a convolution of 4 taps at dilation 3.
+    let (stream, embed, kernel, dilation) = (hidden, 2560_u64, 4_u64, 3_u64);
+    let state_len = (kernel - 1) * dilation;
+    let ple_attributes = BTreeMap::from([
+        ("hc_count".to_string(), Value::Integer(hc as i64)),
+        ("epsilon".to_string(), Value::Float(1e-6)),
+        ("weight_offset".to_string(), Value::Float(1.0)),
+        ("conv_kernel".to_string(), Value::Integer(kernel as i64)),
+        ("conv_dilation".to_string(), Value::Integer(dilation as i64)),
+    ]);
+    let ple_projections = [
+        scaled(bf16_values(width, embed, 960), vec![width, embed], 0.0625),
+        scaled(bf16_values(stream, embed, 961), vec![stream, embed], 0.0625),
+    ];
+    let ple_norms = [
+        scaled(activations(1, width, 962), vec![width], 0.2),
+        scaled(activations(1, width, 963), vec![width], 0.2),
+        scaled(activations(1, width, 964), vec![width], 0.2),
+    ];
+    let ple_convolution = scaled(activations(width, kernel, 965), vec![width, kernel], 0.5);
+    let ple_history = scaled(
+        activations(width, state_len, 966),
+        vec![width, state_len],
+        0.5,
+    );
+    for tokens in [1_u64, 6] {
+        let residual = activations(tokens, width, 967 + tokens as u32);
+        let embeddings = activations(tokens, embed, 968 + tokens as u32);
+        failures.extend(kernel_thread_failures(
+            &format!("ngram-ple, {tokens} token(s)"),
+            &threads,
+            |threads| {
+                let executor = NativeCpuExecutor::with_settings(true, true, threads);
+                let ids: Vec<TensorResourceId> = (0..9)
+                    .map(|index| TensorResourceId::new(format!("ple.{index}")))
+                    .collect();
+                for (offset, weight) in ple_projections.iter().enumerate() {
+                    executor
+                        .write_weight_tensor(ids[2 + offset].clone(), weight.clone())
+                        .unwrap();
+                }
+                let plain = [
+                    (0, &residual),
+                    (1, &embeddings),
+                    (4, &ple_norms[0]),
+                    (5, &ple_norms[1]),
+                    (6, &ple_norms[2]),
+                    (7, &ple_convolution),
+                    (8, &ple_history),
+                ];
+                for (index, tensor) in plain {
+                    executor
+                        .reference()
+                        .write_tensor(ids[index].clone(), tensor.clone());
+                }
+                let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+                let invocation = invocation_reading("ngram-ple", &inputs)
+                    .with_attributes(ple_attributes.clone());
+                executor
+                    .state
+                    .run_multi(executor.reference(), &invocation)
+                    .expect("handled natively")
+                    .unwrap()
+            },
+        ));
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `ngram-ple` reads its key and value projections in place (the key one
+/// compact bf16, the value one f32: it is under the compact threshold) and
+/// matches the shared semantics on the same weights, for one token and
+/// several, expanding none of them.
+#[test]
+fn ngram_ple_reads_its_projections_in_place() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use operator_semantics::{NgramPle, ngram_ple};
+    let (hc, stream, embed, kernel, dilation) = (4_u64, 64_u64, 320_u64, 4_u64, 3_u64);
+    let width = hc * stream;
+    let config = NgramPle {
+        hc_count: hc as usize,
+        epsilon: 1e-6,
+        weight_offset: 1.0,
+        conv_kernel: kernel as usize,
+        conv_dilation: dilation as usize,
+    };
+    let state_len = (kernel - 1) * dilation;
+    let attributes = BTreeMap::from([
+        ("hc_count".to_string(), Value::Integer(hc as i64)),
+        ("epsilon".to_string(), Value::Float(1e-6)),
+        ("weight_offset".to_string(), Value::Float(1.0)),
+        ("conv_kernel".to_string(), Value::Integer(kernel as i64)),
+        ("conv_dilation".to_string(), Value::Integer(dilation as i64)),
+    ]);
+    let scaled = |tensor: HostTensor, shape: Vec<u64>, scale: f32| {
+        let data: Vec<f32> = tensor.data.iter().map(|value| value * scale).collect();
+        HostTensor::new(shape, data).unwrap()
+    };
+    let key_projection = scaled(bf16_values(width, embed, 601), vec![width, embed], 0.125);
+    let value_projection = scaled(bf16_values(stream, embed, 602), vec![stream, embed], 0.125);
+    let norm = |seed: u32| scaled(activations(1, width, seed), vec![width], 0.2);
+    let norms = [norm(603), norm(604), norm(605)];
+    let convolution = scaled(activations(width, kernel, 606), vec![width, kernel], 0.5);
+    let executor = NativeCpuExecutor::with_settings(true, false, 3);
+    let ids: Vec<TensorResourceId> = (0..9)
+        .map(|index| TensorResourceId::new(format!("ple.{index}")))
+        .collect();
+    executor
+        .write_weight_tensor(ids[2].clone(), key_projection.clone())
+        .unwrap();
+    executor
+        .write_weight_tensor(ids[3].clone(), value_projection.clone())
+        .unwrap();
+    assert!(
+        executor.is_compact(&ids[2]),
+        "the key projection is compact"
+    );
+    assert!(
+        !executor.is_compact(&ids[3]),
+        "the value projection stays f32"
+    );
+    let mut history = scaled(
+        activations(width, state_len, 607),
+        vec![width, state_len],
+        0.5,
+    );
+    for tokens in [3_u64, 1] {
+        let hidden = activations(tokens, width, 610 + tokens as u32);
+        let embeddings = activations(tokens, embed, 620 + tokens as u32);
+        let mut host = vec![
+            hidden,
+            embeddings,
+            key_projection.clone(),
+            value_projection.clone(),
+        ];
+        host.extend(norms.iter().cloned());
+        host.push(convolution.clone());
+        host.push(history.clone());
+        for index in [0, 1, 4, 5, 6, 7, 8] {
+            executor
+                .reference()
+                .write_tensor(ids[index].clone(), host[index].clone());
+        }
+        let expected = ngram_ple(&host, config).unwrap();
+        let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+        let invocation =
+            invocation_reading("ngram-ple", &inputs).with_attributes(attributes.clone());
+        let actual = executor
+            .state
+            .run_multi(executor.reference(), &invocation)
+            .expect("handled natively")
+            .unwrap();
+        assert_eq!(actual.len(), 2);
+        for (output, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_close(
+                actual,
+                expected,
+                &format!("{tokens} token(s), output {output}"),
+            );
+        }
+        history = expected[1].clone();
+    }
+    assert_eq!(executor.state.materialized.lock().unwrap().0, 0);
 }
 
 /// A profiled executor reports each Kernel's invocations and seconds, longest

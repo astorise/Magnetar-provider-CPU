@@ -2148,8 +2148,10 @@ impl ProviderExecutionApi for NativeCpuExecutor {
     /// resources are `Opaque`, and callers that need host values read them
     /// through [`Self::read_tensor`].
     fn read_tensor_value(&self, id: &TensorResourceId) -> Option<TensorValue> {
-        (self.is_packed(id) || self.inner.storage.lock().unwrap().contains_key(id))
-            .then_some(TensorValue::Opaque)
+        (self.is_packed(id)
+            || self.state.expert_table(id).is_some()
+            || self.inner.storage.lock().unwrap().contains_key(id))
+        .then_some(TensorValue::Opaque)
     }
 
     fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {

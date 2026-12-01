@@ -2544,6 +2544,13 @@ fn expert_tables_follow_the_packed_weights_setting_and_release() {
         ExpertTableWrite::Stored
     );
     assert_eq!(keeping.state.shape(&id), Some(vec![64, 4]));
+    // The Runtime asks whether a weight resource holds data before it binds
+    // it to a graph: a table does, though it holds no tensor to read back.
+    assert!(matches!(
+        keeping.read_tensor_value(&id),
+        Some(TensorValue::Opaque)
+    ));
     assert!(keeping.release_tensor(&id).unwrap());
     assert!(keeping.state.expert_table(&id).is_none());
+    assert!(keeping.read_tensor_value(&id).is_none());
 }

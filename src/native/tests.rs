@@ -2138,10 +2138,13 @@ fn gated_delta_mixer_reads_compact_weights() {
     for index in [3, 4, 11] {
         assert!(executor.is_compact(&ids[index]), "input {index} is compact");
     }
-    for gate in [None, Some("sigmoid")] {
+    for (gate, order) in [(None, None), (Some("sigmoid"), None), (None, Some("tiled"))] {
         let mut attributes = attributes.clone();
         if let Some(gate) = gate {
             attributes.insert("output_gate_type".into(), Value::String(gate.into()));
+        }
+        if let Some(order) = order {
+            attributes.insert("value_head_order".into(), Value::String(order.into()));
         }
         let config = gated_delta_mixer_from_attributes(&attributes).unwrap();
         let mut states = [
@@ -2184,7 +2187,7 @@ fn gated_delta_mixer_reads_compact_weights() {
                 assert_close(
                     actual,
                     expected,
-                    &format!("{gate:?} gate, {tokens} token(s), output {output}"),
+                    &format!("{gate:?} gate, {order:?} order, {tokens} token(s), output {output}"),
                 );
             }
             states = [expected[1].clone(), expected[2].clone()];

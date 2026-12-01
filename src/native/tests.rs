@@ -183,12 +183,14 @@ fn assert_close(actual: &HostTensor, expected: &HostTensor, what: &str) {
 fn state(int8: bool, threads: usize) -> NativeState {
     NativeState {
         packed: Mutex::new(BTreeMap::new()),
+        experts: Mutex::new(BTreeMap::new()),
         compact: Mutex::new(BTreeMap::new()),
         padding_rows: std::sync::atomic::AtomicUsize::new(0),
         pool: pool::Pool::new(threads),
         decode_pool: None,
         int8_activations: int8,
         materialized: Mutex::new((0, 0.0)),
+        expert_times: Mutex::new(ExpertTimes::default()),
     }
 }
 
@@ -2348,4 +2350,309 @@ fn selected_attention_runs_the_reference_form_on_the_native_provider() {
             );
         }
     }
+}
+
+/// A table over bytes in memory, counting what is read and hinted: what a
+/// mapping of the artifact's file gives the Provider.
+#[derive(Debug)]
+struct MemoryExperts {
+    bytes: Vec<u8>,
+    reads: Mutex<Vec<u64>>,
+    hints: Mutex<Vec<(u64, u64)>>,
+}
+
+impl magnetar_provider_api::ExpertBytes for MemoryExperts {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        self.reads.lock().unwrap().push(offset);
+        let start = offset as usize;
+        out.copy_from_slice(
+            self.bytes
+                .get(start..start + out.len())
+                .ok_or("past the end")?,
+        );
+        Ok(())
+    }
+
+    fn prefetch(&self, spans: &[(u64, u64)]) {
+        self.hints.lock().unwrap().extend_from_slice(spans);
+    }
+}
+
+/// `support-qwen38-flash-next`, design D11: `moe-experts` reading its experts
+/// from tables matches the Reference kernel on the same experts dequantized,
+/// for every packed format, and reads from each table only the experts the
+/// step's router chose, each once, hinted first.
+#[test]
+fn moe_experts_read_from_tables_match_the_reference_kernel() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use magnetar_provider_api::{ExpertTable, ExpertTableWrite, ProviderExecutionApi};
+    use operator_semantics::{MoeExpertOptions, MoeRouting, moe_experts_local_with};
+    let (experts, top_k, tokens) = (6_u64, 2_u64, 5_u64);
+    let (hidden, intermediate) = (256_u64, 256_u64);
+    for format in FORMATS {
+        let gate = packed(format, experts * intermediate, hidden, true, 301);
+        let up = packed(format, experts * intermediate, hidden, true, 302);
+        let down = packed(format, experts * hidden, intermediate, true, 303);
+        let h = activations(tokens, hidden, 304);
+        // Logits that send tokens to a few experts only (1 and 4 never).
+        let mut logits = HostTensor::new(
+            [tokens, experts],
+            (0..tokens * experts)
+                .map(|i| match i % experts {
+                    1 | 4 => -9.0,
+                    other => other as f32 * 0.3 + (i / experts) as f32 * 0.1,
+                })
+                .collect::<Vec<f32>>(),
+        )
+        .unwrap();
+        logits.data[0] = 5.0;
+        let expected = moe_experts_local_with(
+            &h,
+            &logits,
+            [&gate.dequantize(), &up.dequantize(), &down.dequantize()],
+            MoeRouting {
+                experts,
+                top_k,
+                normalize: true,
+            },
+            0,
+            experts,
+            MoeExpertOptions::default(),
+        )
+        .unwrap();
+
+        let executor = NativeCpuExecutor::with_settings(true, false, 2);
+        let ids: Vec<TensorResourceId> = (0..5)
+            .map(|index| TensorResourceId::new(format!("moe.{index}")))
+            .collect();
+        let mut memories = Vec::new();
+        for (index, (weight, rows)) in [(&gate, intermediate), (&up, intermediate), (&down, hidden)]
+            .into_iter()
+            .enumerate()
+        {
+            let memory = Arc::new(MemoryExperts {
+                bytes: weight.bytes().to_vec(),
+                reads: Mutex::new(Vec::new()),
+                hints: Mutex::new(Vec::new()),
+            });
+            let table =
+                ExpertTable::new(memory.clone(), format, experts, rows, weight.stored_cols())
+                    .unwrap();
+            assert_eq!(
+                executor
+                    .write_expert_table(ids[2 + index].clone(), table)
+                    .unwrap(),
+                ExpertTableWrite::Stored,
+                "{format:?}"
+            );
+            memories.push(memory);
+        }
+        assert!(executor.reads_expert_tables());
+        for (id, tensor) in [(&ids[0], &h), (&ids[1], &logits)] {
+            executor
+                .reference()
+                .write_tensor(id.clone(), tensor.clone());
+        }
+        let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+        let attributes = BTreeMap::from([
+            ("experts".to_string(), Value::Integer(experts as i64)),
+            ("top_k".to_string(), Value::Integer(top_k as i64)),
+            ("normalize_top_k".to_string(), Value::Boolean(true)),
+        ]);
+        let invocation = invocation_reading("moe-experts", &inputs).with_attributes(attributes);
+        let actual = executor
+            .state
+            .run(executor.reference(), &invocation)
+            .expect("handled natively")
+            .unwrap();
+        assert_close(&actual, &expected, &format!("{format:?} from tables"));
+
+        // Only the chosen experts were read, once each, after one hint.
+        let mut chosen: Vec<u64> = (0..tokens as usize)
+            .flat_map(|token| {
+                let row = &logits.data[token * experts as usize..(token + 1) * experts as usize];
+                operator_semantics::moe_route(row, top_k as usize, true)
+                    .into_iter()
+                    .map(|(expert, _)| expert as u64)
+            })
+            .collect();
+        chosen.sort_unstable();
+        chosen.dedup();
+        assert!(
+            chosen.len() < experts as usize && chosen.len() > top_k as usize,
+            "the logits choose some experts but not all: {chosen:?}"
+        );
+        for (table, memory) in memories.iter().enumerate() {
+            let expert_bytes = memory.bytes.len() as u64 / experts;
+            let mut read: Vec<u64> = memory
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|offset| offset / expert_bytes)
+                .collect();
+            read.sort_unstable();
+            assert_eq!(read, chosen, "{format:?} table {table}");
+            assert_eq!(
+                memory.hints.lock().unwrap().len(),
+                chosen.len(),
+                "{format:?} table {table}: one hint per chosen expert"
+            );
+        }
+        // A packed expert never expands the table.
+        assert_eq!(
+            executor.state.materialized.lock().unwrap().0,
+            0,
+            "{format:?}"
+        );
+        // The profile counts the experts and the bytes read, once, and a
+        // second call finds nothing.
+        let profile = executor.take_profile();
+        assert_eq!(profile.experts.calls, 1, "{format:?}");
+        assert_eq!(profile.experts.experts, chosen.len() as u64, "{format:?}");
+        let table_bytes: u64 = memories
+            .iter()
+            .map(|memory| memory.bytes.len() as u64)
+            .sum();
+        assert_eq!(
+            profile.experts.bytes_read,
+            table_bytes / experts * chosen.len() as u64,
+            "{format:?}: the chosen experts' bytes of the three tables"
+        );
+        assert!(profile.experts.read_seconds >= 0.0 && profile.experts.compute_seconds > 0.0);
+        assert_eq!(executor.take_profile(), CpuProfile::default(), "{format:?}");
+    }
+}
+
+/// A form of `moe-experts` the table kernel does not read (GELU experts here)
+/// is left to the dense kernel, and any other reader of the stacked tensor
+/// gets what staging it would have given: the whole table, kept packed from
+/// then on.
+#[test]
+fn another_reader_of_an_expert_table_gets_the_whole_table() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use magnetar_provider_api::{ExpertTable, ProviderExecutionApi};
+    let (experts, rows, cols) = (3_u64, 4_u64, 64_u64);
+    let weight = packed(PackedWeightFormat::Q8_0, experts * rows, cols, true, 321);
+    let executor = NativeCpuExecutor::with_settings(true, false, 1);
+    let ids: Vec<TensorResourceId> = (0..5)
+        .map(|index| TensorResourceId::new(format!("moe.{index}")))
+        .collect();
+    for id in &ids[2..] {
+        let memory = Arc::new(MemoryExperts {
+            bytes: weight.bytes().to_vec(),
+            reads: Mutex::new(Vec::new()),
+            hints: Mutex::new(Vec::new()),
+        });
+        let table =
+            ExpertTable::new(memory, PackedWeightFormat::Q8_0, experts, rows, cols).unwrap();
+        executor.write_expert_table(id.clone(), table).unwrap();
+    }
+    let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+    for (name, value) in [
+        ("activation", Value::String("gelu".into())),
+        ("routing_scoring", Value::String("sigmoid".into())),
+    ] {
+        let attributes = BTreeMap::from([
+            ("experts".to_string(), Value::Integer(experts as i64)),
+            ("top_k".to_string(), Value::Integer(2)),
+            (name.to_string(), value),
+        ]);
+        let invocation = invocation_reading("moe-experts", &inputs).with_attributes(attributes);
+        assert!(
+            executor
+                .state
+                .run(executor.reference(), &invocation)
+                .is_none(),
+            "{name}: left to the dense kernel"
+        );
+    }
+    assert!(executor.state.weight(&ids[2]).is_none());
+    let tensor = executor
+        .state
+        .materialize(&ids[2])
+        .expect("the whole table");
+    let staged = weight.dequantize();
+    assert_eq!(tensor.shape, staged.shape);
+    assert_eq!(tensor.data, staged.data);
+    assert!(
+        executor.state.weight(&ids[2]).is_some(),
+        "kept packed from then on"
+    );
+    assert!(executor.state.expert_table(&ids[2]).is_some());
+    assert_eq!(executor.state.materialized.lock().unwrap().0, 1);
+}
+
+/// A profiled executor reports each Kernel's invocations and seconds, longest
+/// first, and starts afresh after the report.
+#[test]
+fn a_profiled_executor_reports_and_resets() {
+    let executor = NativeCpuExecutor::with_settings(true, false, 1).profiled();
+    executor.profile("slow", Some(std::time::Instant::now()));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    executor.profile(
+        "slow",
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(5)),
+    );
+    executor.profile("fast", Some(std::time::Instant::now()));
+    let profile = executor.take_profile();
+    let names: Vec<(&str, u64)> = profile
+        .kernels
+        .iter()
+        .map(|(name, count, _)| (name.as_str(), *count))
+        .collect();
+    assert_eq!(names, vec![("slow", 2), ("fast", 1)]);
+    assert!(executor.take_profile().kernels.is_empty());
+    // An executor that is not profiled reports no Kernel.
+    let plain = NativeCpuExecutor::with_settings(true, false, 1);
+    plain.profile("slow", Some(std::time::Instant::now()));
+    assert!(plain.take_profile().kernels.is_empty());
+}
+
+/// A Provider with packed weights off declines tables, and one with them on
+/// forgets a table when its resource is released.
+#[test]
+fn expert_tables_follow_the_packed_weights_setting_and_release() {
+    use magnetar_provider_api::{ExpertTable, ExpertTableWrite, ProviderExecutionApi};
+    let weight = packed(PackedWeightFormat::Q8_0, 4, 64, true, 311);
+    let table = || {
+        ExpertTable::new(
+            Arc::new(MemoryExperts {
+                bytes: weight.bytes().to_vec(),
+                reads: Mutex::new(Vec::new()),
+                hints: Mutex::new(Vec::new()),
+            }),
+            PackedWeightFormat::Q8_0,
+            2,
+            2,
+            64,
+        )
+        .unwrap()
+    };
+    let declining = NativeCpuExecutor::with_settings(false, false, 1);
+    assert!(!declining.reads_expert_tables());
+    let id = TensorResourceId::new("experts");
+    assert_eq!(
+        declining.write_expert_table(id.clone(), table()).unwrap(),
+        ExpertTableWrite::Declined
+    );
+    let keeping = NativeCpuExecutor::with_settings(true, false, 1);
+    assert_eq!(
+        keeping.write_expert_table(id.clone(), table()).unwrap(),
+        ExpertTableWrite::Stored
+    );
+    assert_eq!(keeping.state.shape(&id), Some(vec![64, 4]));
+    // The Runtime asks whether a weight resource holds data before it binds
+    // it to a graph: a table does, though it holds no tensor to read back.
+    assert!(matches!(
+        keeping.read_tensor_value(&id),
+        Some(TensorValue::Opaque)
+    ));
+    assert!(keeping.release_tensor(&id).unwrap());
+    assert!(keeping.state.expert_table(&id).is_none());
+    assert!(keeping.read_tensor_value(&id).is_none());
 }

@@ -1854,6 +1854,17 @@ impl NativeCpuExecutor {
                     .map(|count| count.get())
                     .unwrap_or(1)
             });
+        Self::from_environment(threads)
+    }
+
+    /// [`Self::new`] with `threads` threads, whatever [`THREADS_ENV`] says:
+    /// every other control still comes from the environment (measuring how
+    /// a run scales with its threads).
+    pub fn with_threads(threads: usize) -> Self {
+        Self::from_environment(threads.max(1))
+    }
+
+    fn from_environment(threads: usize) -> Self {
         let decode_threads = std::env::var(DECODE_THREADS_ENV)
             .ok()
             .and_then(|value| match value.as_str() {

@@ -190,6 +190,7 @@ fn state(int8: bool, threads: usize) -> NativeState {
         decode_pool: None,
         int8_activations: int8,
         materialized: Mutex::new((0, 0.0)),
+        expert_times: Mutex::new(ExpertTimes::default()),
     }
 }
 
@@ -2508,7 +2509,49 @@ fn moe_experts_read_from_tables_match_the_reference_kernel() {
             0,
             "{format:?}"
         );
+        // The profile counts the experts and the bytes read, once, and a
+        // second call finds nothing.
+        let profile = executor.take_profile();
+        assert_eq!(profile.experts.calls, 1, "{format:?}");
+        assert_eq!(profile.experts.experts, chosen.len() as u64, "{format:?}");
+        let table_bytes: u64 = memories
+            .iter()
+            .map(|memory| memory.bytes.len() as u64)
+            .sum();
+        assert_eq!(
+            profile.experts.bytes_read,
+            table_bytes / experts * chosen.len() as u64,
+            "{format:?}: the chosen experts' bytes of the three tables"
+        );
+        assert!(profile.experts.read_seconds >= 0.0 && profile.experts.compute_seconds > 0.0);
+        assert_eq!(executor.take_profile(), CpuProfile::default(), "{format:?}");
     }
+}
+
+/// A profiled executor reports each Kernel's invocations and seconds, longest
+/// first, and starts afresh after the report.
+#[test]
+fn a_profiled_executor_reports_and_resets() {
+    let executor = NativeCpuExecutor::with_settings(true, false, 1).profiled();
+    executor.profile("slow", Some(std::time::Instant::now()));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    executor.profile(
+        "slow",
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(5)),
+    );
+    executor.profile("fast", Some(std::time::Instant::now()));
+    let profile = executor.take_profile();
+    let names: Vec<(&str, u64)> = profile
+        .kernels
+        .iter()
+        .map(|(name, count, _)| (name.as_str(), *count))
+        .collect();
+    assert_eq!(names, vec![("slow", 2), ("fast", 1)]);
+    assert!(executor.take_profile().kernels.is_empty());
+    // An executor that is not profiled reports no Kernel.
+    let plain = NativeCpuExecutor::with_settings(true, false, 1);
+    plain.profile("slow", Some(std::time::Instant::now()));
+    assert!(plain.take_profile().kernels.is_empty());
 }
 
 /// A Provider with packed weights off declines tables, and one with them on

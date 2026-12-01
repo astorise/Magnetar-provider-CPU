@@ -227,6 +227,38 @@ struct NativeState {
     /// Packed weights expanded to f32 for a caller or Kernel without a
     /// packed path: count and seconds (reported with [`PROFILE_ENV`]).
     materialized: Mutex<(u64, f64)>,
+    /// Where the table-reading `moe-experts` spent its time since the last
+    /// [`NativeCpuExecutor::take_profile`].
+    expert_times: Mutex<ExpertTimes>,
+}
+
+/// Where the `moe-experts` that reads experts from tables spent its time
+/// (`support-qwen38-flash-next` task 4.1): the router's choice and the
+/// hints, reading the chosen experts' bytes out of their tables (one serial
+/// copy per matrix), and the three packed matmuls with the activation and
+/// the combine.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExpertTimes {
+    /// `moe-experts` invocations.
+    pub calls: u64,
+    /// Experts run, summed over the invocations.
+    pub experts: u64,
+    /// Bytes read out of the tables.
+    pub bytes_read: u64,
+    pub route_seconds: f64,
+    pub read_seconds: f64,
+    pub compute_seconds: f64,
+}
+
+/// What [`NativeCpuExecutor::take_profile`] hands back, and resets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CpuProfile {
+    /// Per Kernel name: invocations and seconds, longest first.
+    pub kernels: Vec<(String, u64, f64)>,
+    /// Packed weights expanded to f32 for a Kernel without a packed path:
+    /// count and seconds.
+    pub expanded: (u64, f64),
+    pub experts: ExpertTimes,
 }
 
 /// A dot product in eight independent lanes, so it vectorizes.
@@ -1252,6 +1284,7 @@ impl NativeState {
                         .into(),
                 });
             }
+            let route_started = std::time::Instant::now();
             // Each chosen expert with the tokens that chose it and the weight
             // each gave it.
             let mut chosen: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
@@ -1269,6 +1302,18 @@ impl NativeState {
                 table.prefetch(&selected);
             }
             let read_failed = |reason: String| KernelError::KernelExecutionFailed { reason };
+            let route_seconds = route_started.elapsed().as_secs_f64();
+            let loop_started = std::time::Instant::now();
+            let (mut read_seconds, mut bytes_read) = (0.0_f64, 0_u64);
+            // Reads one chosen matrix out of its table, timed.
+            let mut read =
+                |table: &ExpertTable, expert: u64| -> Result<PackedWeight, KernelError> {
+                    let started = std::time::Instant::now();
+                    let weight = table.expert(expert).map_err(read_failed)?;
+                    read_seconds += started.elapsed().as_secs_f64();
+                    bytes_read += weight.bytes().len() as u64;
+                    Ok(weight)
+                };
             let mut out = vec![0.0_f32; tokens * hidden];
             for (expert, routed) in &chosen {
                 let expert = *expert as u64;
@@ -1281,11 +1326,10 @@ impl NativeState {
                     .collect();
                 let x = HostTensor::new([routed.len() as u64, hidden as u64], rows)
                     .map_err(KernelError::from)?;
-                let gated = self.packed_matmul(&x, &gate.expert(expert).map_err(read_failed)?)?;
-                let upped = self.packed_matmul(&x, &up.expert(expert).map_err(read_failed)?)?;
+                let gated = self.packed_matmul(&x, &read(gate, expert)?)?;
+                let upped = self.packed_matmul(&x, &read(up, expert)?)?;
                 let activated = silu_times(gated, &upped)?;
-                let projected =
-                    self.packed_matmul(&activated, &down.expert(expert).map_err(read_failed)?)?;
+                let projected = self.packed_matmul(&activated, &read(down, expert)?)?;
                 for (row, (token, weight)) in routed.iter().enumerate() {
                     let target = &mut out[token * hidden..(token + 1) * hidden];
                     for (slot, value) in target
@@ -1296,6 +1340,15 @@ impl NativeState {
                     }
                 }
             }
+            let loop_seconds = loop_started.elapsed().as_secs_f64();
+            let mut times = self.expert_times.lock().unwrap();
+            times.calls += 1;
+            times.experts += chosen.len() as u64;
+            times.bytes_read += bytes_read;
+            times.route_seconds += route_seconds;
+            times.read_seconds += read_seconds;
+            times.compute_seconds += loop_seconds - read_seconds;
+            drop(times);
             HostTensor::new([tokens as u64, hidden as u64], out).map_err(KernelError::from)
         })())
     }
@@ -1819,6 +1872,33 @@ impl NativeCpuExecutor {
         executor
     }
 
+    /// This executor, with per-Kernel profiling on as [`PROFILE_ENV`] has it
+    /// (read it with [`Self::take_profile`] rather than at drop).
+    pub fn profiled(mut self) -> Self {
+        self.profile = Some(Mutex::new(BTreeMap::new()));
+        self
+    }
+
+    /// The profile since the last call, and a fresh one: per-Kernel
+    /// invocations and seconds when profiling is on ([`Self::profiled`],
+    /// [`PROFILE_ENV`]), and where the table-reading `moe-experts` spent its
+    /// time, always.
+    pub fn take_profile(&self) -> CpuProfile {
+        let mut kernels: Vec<(String, u64, f64)> = match &self.profile {
+            Some(profile) => std::mem::take(&mut *profile.lock().unwrap())
+                .into_iter()
+                .map(|(name, (count, seconds))| (name, count, seconds))
+                .collect(),
+            None => Vec::new(),
+        };
+        kernels.sort_by(|a, b| b.2.total_cmp(&a.2));
+        CpuProfile {
+            kernels,
+            expanded: std::mem::take(&mut *self.state.materialized.lock().unwrap()),
+            experts: std::mem::take(&mut *self.state.expert_times.lock().unwrap()),
+        }
+    }
+
     /// An executor with explicit controls (tests, embedders).
     pub fn with_settings(packed_weights: bool, int8_activations: bool, threads: usize) -> Self {
         Self::with_pools(packed_weights, int8_activations, threads, None)
@@ -1842,6 +1922,7 @@ impl NativeCpuExecutor {
             decode_pool: decode_threads.map(pool::Pool::new),
             int8_activations,
             materialized: Mutex::new((0, 0.0)),
+            expert_times: Mutex::new(ExpertTimes::default()),
         });
         let inner = ReferenceCpuExecutor {
             provider_name: NATIVE_CPU_PROVIDER_NAME,

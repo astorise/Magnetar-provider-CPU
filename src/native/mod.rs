@@ -23,7 +23,9 @@ pub mod quant;
 mod topology;
 
 use super::*;
-use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightWrite};
+use magnetar_provider_api::{
+    ExpertTable, ExpertTableWrite, packed_weight::PackedWeight, packed_weight::PackedWeightWrite,
+};
 use std::sync::OnceLock;
 
 /// Stable, package-qualified optimized CPU Provider identity.
@@ -208,6 +210,10 @@ fn transpose(values: &[u16], rows: usize, cols: usize) -> Vec<u16> {
 
 struct NativeState {
     packed: Mutex<BTreeMap<TensorResourceId, Arc<PackedWeight>>>,
+    /// Routed experts kept in the artifact and read by expert
+    /// (`support-qwen38-flash-next`, design D11): one projection of every
+    /// expert of a layer, never expanded.
+    experts: Mutex<BTreeMap<TensorResourceId, Arc<ExpertTable>>>,
     compact: Mutex<BTreeMap<TensorResourceId, Arc<CompactWeight>>>,
     /// While a bucketed prefill replays, its padding row count: row
     /// matmuls of more rows compute only the leading ones, whose results
@@ -325,6 +331,10 @@ impl NativeState {
 
     fn weight(&self, id: &TensorResourceId) -> Option<Arc<PackedWeight>> {
         self.packed.lock().unwrap().get(id).cloned()
+    }
+
+    fn expert_table(&self, id: &TensorResourceId) -> Option<Arc<ExpertTable>> {
+        self.experts.lock().unwrap().get(id).cloned()
     }
 
     fn compact(&self, id: &TensorResourceId) -> Option<Arc<CompactWeight>> {
@@ -1156,6 +1166,140 @@ fn silu_times_value(g: f32, u: f32) -> f32 {
 }
 
 impl NativeState {
+    /// `moe-experts` over expert tables (design D11): each token's experts are
+    /// routed as the shared semantics route them, then the tokens that chose
+    /// an expert are gathered and run through it together, so a step reads an
+    /// expert's bytes once however many tokens chose it (a prefill chunk
+    /// touches nearly every expert of a layer; a decode token ten of 512).
+    /// `None` when the gate, up and down are not all tables (the Reference
+    /// kernel then runs).
+    fn moe_experts(
+        &self,
+        executor: &ReferenceCpuExecutor,
+        invocation: &KernelInvocation,
+    ) -> Option<Result<HostTensor, KernelError>> {
+        let tables: Vec<Arc<ExpertTable>> = (2..5)
+            .map(|index| self.expert_table(&invocation.inputs.get(index)?.resource.id))
+            .collect::<Option<_>>()?;
+        Some((|| {
+            let unsupported = |attribute: &str| KernelError::KernelAttributeUnsupported {
+                attribute: format!("moe-experts over expert tables: {attribute}"),
+            };
+            let integer = |name: &str| {
+                ReferenceCpuExecutor::attribute_integer(&invocation.attributes, name)
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                        attribute: name.into(),
+                    })
+            };
+            let routing = operator_semantics::MoeRouting {
+                experts: integer("experts")?,
+                top_k: integer("top_k")?,
+                normalize: ReferenceCpuExecutor::attribute_bool(
+                    &invocation.attributes,
+                    "normalize_top_k",
+                    false,
+                ),
+            };
+            // Only the plain form: SiLU experts, softmax routing, every
+            // expert on this Device, no per-expert scale.
+            if invocation.inputs.len() != 5
+                || !matches!(
+                    invocation.attributes.get("activation"),
+                    None | Some(OperatorAttributeValue::String(_))
+                )
+                || matches!(
+                    invocation.attributes.get("activation"),
+                    Some(OperatorAttributeValue::String(name)) if name != "silu"
+                )
+                || operator_semantics::moe_local_experts(&invocation.attributes, routing.experts)
+                    != (0, routing.experts)
+                || operator_semantics::sigmoid_routing_from_attributes(
+                    &invocation.attributes,
+                    routing.top_k,
+                )
+                .map_err(KernelError::from)?
+                .is_some()
+            {
+                return Err(unsupported("only the plain form is read from tables"));
+            }
+            let hidden_states = executor.input_tensor(invocation, 0)?;
+            let logits = executor.input_tensor(invocation, 1)?;
+            let (tokens, hidden) = hidden_states.rows_cols().map_err(KernelError::from)?;
+            let (tokens, hidden) = (tokens as usize, hidden as usize);
+            if logits.shape != [tokens as u64, routing.experts] {
+                return Err(KernelError::KernelExecutionFailed {
+                    reason: format!(
+                        "moe-experts expects [{tokens}, {}] logits, got {:?}",
+                        routing.experts, logits.shape
+                    ),
+                });
+            }
+            let [gate, up, down] = [&tables[0], &tables[1], &tables[2]];
+            let intermediate = gate.rows_per_expert();
+            let shapes_fit = tables
+                .iter()
+                .all(|table| table.experts() == routing.experts)
+                && [gate, up].iter().all(|table| {
+                    table.stored_cols() == hidden as u64 && table.rows_per_expert() == intermediate
+                })
+                && down.stored_cols() == intermediate
+                && down.rows_per_expert() == hidden as u64;
+            if !shapes_fit {
+                return Err(KernelError::KernelExecutionFailed {
+                    reason: "moe-experts' expert tables do not fit its hidden width and \
+                             experts"
+                        .into(),
+                });
+            }
+            // Each chosen expert with the tokens that chose it and the weight
+            // each gave it.
+            let mut chosen: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+            for token in 0..tokens {
+                let row = &logits.data
+                    [token * routing.experts as usize..(token + 1) * routing.experts as usize];
+                for (expert, weight) in
+                    operator_semantics::moe_route(row, routing.top_k as usize, routing.normalize)
+                {
+                    chosen.entry(expert).or_default().push((token, weight));
+                }
+            }
+            let selected: Vec<u64> = chosen.keys().map(|&expert| expert as u64).collect();
+            for table in &tables {
+                table.prefetch(&selected);
+            }
+            let read_failed = |reason: String| KernelError::KernelExecutionFailed { reason };
+            let mut out = vec![0.0_f32; tokens * hidden];
+            for (expert, routed) in &chosen {
+                let expert = *expert as u64;
+                let rows: Vec<f32> = routed
+                    .iter()
+                    .flat_map(|(token, _)| {
+                        &hidden_states.data[token * hidden..(token + 1) * hidden]
+                    })
+                    .copied()
+                    .collect();
+                let x = HostTensor::new([routed.len() as u64, hidden as u64], rows)
+                    .map_err(KernelError::from)?;
+                let gated = self.packed_matmul(&x, &gate.expert(expert).map_err(read_failed)?)?;
+                let upped = self.packed_matmul(&x, &up.expert(expert).map_err(read_failed)?)?;
+                let activated = silu_times(gated, &upped)?;
+                let projected =
+                    self.packed_matmul(&activated, &down.expert(expert).map_err(read_failed)?)?;
+                for (row, (token, weight)) in routed.iter().enumerate() {
+                    let target = &mut out[token * hidden..(token + 1) * hidden];
+                    for (slot, value) in target
+                        .iter_mut()
+                        .zip(&projected.data[row * hidden..(row + 1) * hidden])
+                    {
+                        *slot += weight * value;
+                    }
+                }
+            }
+            HostTensor::new([tokens as u64, hidden as u64], out).map_err(KernelError::from)
+        })())
+    }
+
     /// The compact weight a matmul-family invocation this Provider runs
     /// as a dense product reads, if it is one.
     fn product_weight(&self, invocation: &KernelInvocation) -> Option<Arc<CompactWeight>> {
@@ -1543,6 +1687,7 @@ impl PackedWeights for NativeState {
                 Some(gate.and_then(|gate| up.and_then(|up| silu_times(gate, &up))))
             }
             "attention" => self.attention(executor, invocation),
+            "moe-experts" => self.moe_experts(executor, invocation),
             "embedding" => {
                 let id = &invocation.inputs.first()?.resource.id;
                 let rows = match (self.weight(id), self.compact(id)) {
@@ -1583,6 +1728,12 @@ impl PackedWeights for NativeState {
     fn shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
         if let Some(weight) = self.weight(id) {
             return Some(weight.logical_shape().to_vec());
+        }
+        if let Some(table) = self.expert_table(id) {
+            return Some(vec![
+                table.stored_cols(),
+                table.experts() * table.rows_per_expert(),
+            ]);
         }
         self.compact(id)
             .map(|weight| vec![weight.rows as u64, weight.cols as u64])
@@ -1684,6 +1835,7 @@ impl NativeCpuExecutor {
     ) -> Self {
         let state = Arc::new(NativeState {
             packed: Mutex::new(BTreeMap::new()),
+            experts: Mutex::new(BTreeMap::new()),
             compact: Mutex::new(BTreeMap::new()),
             padding_rows: std::sync::atomic::AtomicUsize::new(0),
             pool: pool::Pool::new(threads),
@@ -1798,7 +1950,8 @@ impl NativeCpuExecutor {
     fn forget_packed(&self, id: &TensorResourceId) -> bool {
         let packed = self.state.packed.lock().unwrap().remove(id).is_some();
         let compact = self.state.compact.lock().unwrap().remove(id).is_some();
-        packed || compact
+        let experts = self.state.experts.lock().unwrap().remove(id).is_some();
+        packed || compact || experts
     }
 }
 
@@ -1907,6 +2060,28 @@ impl ProviderExecutionApi for NativeCpuExecutor {
             .unwrap()
             .insert(id, Arc::new(compact));
         Ok(())
+    }
+
+    fn reads_expert_tables(&self) -> bool {
+        self.packed_weights
+    }
+
+    fn write_expert_table(
+        &self,
+        id: TensorResourceId,
+        table: ExpertTable,
+    ) -> Result<ExpertTableWrite, ProviderExecutionError> {
+        self.poison_capture("an expert table write");
+        if !self.packed_weights {
+            return Ok(ExpertTableWrite::Declined);
+        }
+        self.inner.storage.lock().unwrap().remove(&id);
+        self.state
+            .experts
+            .lock()
+            .unwrap()
+            .insert(id, Arc::new(table));
+        Ok(ExpertTableWrite::Stored)
     }
 
     fn write_packed_weight_tensor(

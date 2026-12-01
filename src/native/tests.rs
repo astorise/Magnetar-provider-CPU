@@ -2199,6 +2199,225 @@ fn gated_delta_mixer_reads_compact_weights() {
     assert_eq!(executor.state.materialized.lock().unwrap().0, 0);
 }
 
+/// `gated-delta-mixer` with its five projection weights held packed (the
+/// real export's `IQ4_XS` and `IQ3_S` ones: stored `[out, in]`, so the packed
+/// matmul reads their rows) matches the shared semantics on the same weights
+/// dequantized, and expands none of them: before it, a packed projection sent
+/// the whole mixer to the Reference kernel, 300 ms a layer.
+#[test]
+fn gated_delta_mixer_reads_packed_projections() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use operator_semantics::{gated_delta_mixer, gated_delta_mixer_from_attributes};
+    let (key_heads, value_heads, key_dim, value_dim, conv_kernel, hidden) =
+        (2_u64, 4_u64, 32_u64, 32_u64, 4_u64, 512_u64);
+    let channels = 2 * key_heads * key_dim + value_heads * value_dim;
+    let value_width = value_heads * value_dim;
+    let mut attributes = BTreeMap::new();
+    for (name, value) in [
+        ("key_heads", key_heads),
+        ("value_heads", value_heads),
+        ("key_dim", key_dim),
+        ("value_dim", value_dim),
+        ("conv_kernel", conv_kernel),
+    ] {
+        attributes.insert(name.to_string(), Value::Integer(value as i64));
+    }
+    attributes.insert("epsilon".into(), Value::Float(1e-6));
+    let config = gated_delta_mixer_from_attributes(&attributes).unwrap();
+    let scaled = |tensor: HostTensor, shape: Vec<u64>, scale: f32| {
+        let data: Vec<f32> = tensor.data.iter().map(|value| value * scale).collect();
+        HostTensor::new(shape, data).unwrap()
+    };
+    let vector =
+        |len: u64, seed: u32, scale: f32| scaled(activations(1, len, seed), vec![len], scale);
+    // Whether each projection is stored `[out, in]` (false) or `[in, out]`
+    // (true: the weight accumulates its rows). The two small gates' outputs
+    // are not a whole block, so they are always stored `[out, in]`.
+    for (format, flipped) in [
+        (PackedWeightFormat::Q8_0, false),
+        (PackedWeightFormat::Q4_0, true),
+    ] {
+        let projection = |out: u64, input: u64, seed: u32, flip: bool| {
+            if flip {
+                packed(format, input, out, true, seed)
+            } else {
+                packed(format, out, input, false, seed)
+            }
+        };
+        let packed_weights = [
+            projection(channels, hidden, 401, flipped),
+            projection(value_width, hidden, 402, flipped),
+            projection(value_heads, hidden, 403, false),
+            projection(value_heads, hidden, 404, false),
+        ];
+        let out_projection = projection(hidden, value_width, 405, flipped);
+        let small = [
+            scaled(
+                activations(channels, conv_kernel, 406),
+                vec![channels, conv_kernel],
+                0.5,
+            ),
+            vector(value_heads, 407, 0.5),
+            vector(value_heads, 408, 0.5),
+            vector(value_dim, 409, 0.2),
+        ];
+        // f32 activations: int8 ones would differ from the f32 semantics.
+        let executor = NativeCpuExecutor::with_settings(true, false, 3);
+        let ids: Vec<TensorResourceId> = (0..13)
+            .map(|index| TensorResourceId::new(format!("mixer.{index}")))
+            .collect();
+        for (offset, weight) in packed_weights.iter().enumerate() {
+            executor
+                .write_packed_weight_tensor(ids[3 + offset].clone(), weight.clone())
+                .unwrap();
+        }
+        executor
+            .write_packed_weight_tensor(ids[11].clone(), out_projection.clone())
+            .unwrap();
+        for (offset, tensor) in small.iter().enumerate() {
+            executor
+                .reference()
+                .write_tensor(ids[7 + offset].clone(), tensor.clone());
+        }
+        let mut states = [
+            scaled(
+                activations(channels, conv_kernel, 410),
+                vec![channels, conv_kernel],
+                0.5,
+            ),
+            scaled(
+                activations(value_heads, key_dim * value_dim, 411),
+                vec![value_heads, key_dim, value_dim],
+                0.2,
+            ),
+        ];
+        for tokens in [5_u64, 1] {
+            let hidden_states = activations(tokens, hidden, 412 + tokens as u32);
+            let mask = HostTensor::new([tokens], vec![1.0; tokens as usize]).unwrap();
+            let mut host = vec![hidden_states, states[0].clone(), states[1].clone()];
+            host.extend(packed_weights.iter().map(PackedWeight::dequantize));
+            host.extend(small.iter().cloned());
+            host.push(out_projection.dequantize());
+            host.push(mask);
+            for index in [0, 1, 2, 12] {
+                executor
+                    .reference()
+                    .write_tensor(ids[index].clone(), host[index].clone());
+            }
+            let expected = gated_delta_mixer(&host, config).unwrap();
+            let inputs: Vec<&TensorResourceId> = ids.iter().collect();
+            let invocation = invocation_reading("gated-delta-mixer", &inputs)
+                .with_attributes(attributes.clone());
+            let actual = executor
+                .state
+                .run_multi(executor.reference(), &invocation)
+                .expect("handled natively")
+                .unwrap();
+            for (output, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_close(
+                    actual,
+                    expected,
+                    &format!("{format:?}, flipped {flipped}, {tokens} token(s), output {output}"),
+                );
+            }
+            states = [expected[1].clone(), expected[2].clone()];
+        }
+        assert_eq!(
+            executor.state.materialized.lock().unwrap().0,
+            0,
+            "{format:?}: no packed projection was expanded"
+        );
+    }
+}
+
+/// `gated-residual` reads its weights in place, compact or packed, and
+/// matches the shared semantics on the same weights as f32 (with and without
+/// the injection projection), expanding none of them.
+#[test]
+fn gated_residual_reads_its_weights_in_place() {
+    use magnetar_core::operator::OperatorAttributeValue as Value;
+    use operator_semantics::{GatedResidual, gated_residual};
+    let (hc, hidden, rank, tokens) = (4_u64, 256_u64, 64_u64, 3_u64);
+    let width = hc * hidden;
+    let config = GatedResidual {
+        hc_count: hc as usize,
+        epsilon: 1e-6,
+        weight_offset: 1.0,
+    };
+    let attributes = BTreeMap::from([
+        ("hc_count".to_string(), Value::Integer(hc as i64)),
+        ("epsilon".to_string(), Value::Float(1e-6)),
+        ("weight_offset".to_string(), Value::Float(1.0)),
+    ]);
+    let scaled = |tensor: HostTensor, scale: f32| {
+        let data: Vec<f32> = tensor.data.iter().map(|value| value * scale).collect();
+        HostTensor::new(tensor.shape.clone(), data).unwrap()
+    };
+    let residual = activations(tokens, width, 501);
+    let norm = HostTensor::new([width], scaled(activations(1, width, 502), 0.2).data).unwrap();
+    for packed_weights in [false, true] {
+        // The down projection `[rank, width]`, the up one `[width, rank]` and
+        // the injection `[hc, width]`, in checkpoint `[out, in]` order.
+        let shapes = [[rank, width], [width, rank], [hc, width]];
+        let executor = NativeCpuExecutor::with_settings(true, false, 3);
+        let ids: Vec<TensorResourceId> = (0..5)
+            .map(|index| TensorResourceId::new(format!("residual.{index}")))
+            .collect();
+        let mut host = vec![residual.clone(), norm.clone()];
+        for (offset, [rows, cols]) in shapes.into_iter().enumerate() {
+            let id = ids[2 + offset].clone();
+            if packed_weights {
+                let weight = packed(
+                    PackedWeightFormat::Q8_0,
+                    rows,
+                    cols,
+                    false,
+                    510 + offset as u32,
+                );
+                host.push(weight.dequantize());
+                executor.write_packed_weight_tensor(id, weight).unwrap();
+            } else {
+                // Exact bfloat16 values, so the Provider keeps them compact.
+                let weight = scaled(bf16_values(rows, cols, 510 + offset as u32), 0.125);
+                host.push(weight.clone());
+                executor.write_weight_tensor(id.clone(), weight).unwrap();
+                // The two projections of the stream width are big enough to be
+                // kept compact; the injection's four rows are not.
+                assert_eq!(executor.is_compact(&id), offset < 2, "weight {offset}");
+            }
+        }
+        for index in [0, 1] {
+            executor
+                .reference()
+                .write_tensor(ids[index].clone(), host[index].clone());
+        }
+        for inputs in [4_usize, 5] {
+            let expected = gated_residual(&host[..inputs], config).unwrap();
+            let used: Vec<&TensorResourceId> = ids[..inputs].iter().collect();
+            let invocation =
+                invocation_reading("gated-residual", &used).with_attributes(attributes.clone());
+            let actual = executor
+                .state
+                .run_multi(executor.reference(), &invocation)
+                .expect("handled natively")
+                .unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (output, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_close(
+                    actual,
+                    expected,
+                    &format!("packed {packed_weights}, {inputs} inputs, output {output}"),
+                );
+            }
+        }
+        assert_eq!(
+            executor.state.materialized.lock().unwrap().0,
+            0,
+            "packed {packed_weights}: no weight was expanded"
+        );
+    }
+}
+
 /// Design D8: the optimized Provider advertises the gathered form of the
 /// n-gram embedding, so the Runtime may send it the rows it read by itself.
 #[test]

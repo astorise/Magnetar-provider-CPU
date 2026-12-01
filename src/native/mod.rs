@@ -1573,17 +1573,23 @@ impl NativeState {
         }
     }
 
-    /// `a x wᵀ` for a dense weight `w` in checkpoint `[out, in]` order,
-    /// compact or f32, across the pool; `None` for a packed weight or
-    /// mismatched shapes.
+    /// `a x wᵀ` for a weight `w` in checkpoint `[out, in]` order, packed,
+    /// compact or f32, across the pool; `None` for mismatched shapes.
     fn project(
         &self,
         executor: &ReferenceCpuExecutor,
         a: &HostTensor,
         id: &TensorResourceId,
     ) -> Option<Result<HostTensor, KernelError>> {
-        if self.weight(id).is_some() {
-            return None;
+        // A packed weight: `[out, in]` rows are the output columns of one
+        // packed matmul; a weight stored the other way round accumulates its
+        // rows instead (`packed_axpy`).
+        if let Some(weight) = self.weight(id) {
+            return Some(if weight.transposed() {
+                self.packed_axpy(a, &weight)
+            } else {
+                self.packed_matmul(a, &weight)
+            });
         }
         match self.compact(id) {
             // A weight held transposed is used the other way round.
@@ -1610,12 +1616,62 @@ impl NativeState {
         }
     }
 
+    /// `gated-residual` (Qwen4-Exp's hyper-connection mix,
+    /// `support-qwen38-flash-next`): the normalization and everything
+    /// elementwise as the shared semantics compute them, its projections (the
+    /// low-rank down and up, and the injection) as this Provider's dense
+    /// matmuls reading the weights in place across the pool, where the
+    /// Reference kernel expands each of them to f32 for every call (96 times a
+    /// decode step, 14 ms each, on the real export's `[10240, 320]` weights).
+    fn gated_residual(
+        &self,
+        executor: &ReferenceCpuExecutor,
+        invocation: &KernelInvocation,
+    ) -> Option<Result<Vec<HostTensor>, KernelError>> {
+        if cfg!(target_arch = "wasm32") || !(4..=5).contains(&invocation.inputs.len()) {
+            return None;
+        }
+        let id = |index: usize| &invocation.inputs[index].resource.id;
+        Some((|| {
+            let config = operator_semantics::gated_residual_from_attributes(&invocation.attributes)
+                .map_err(KernelError::from)?;
+            let shape_error = || KernelError::KernelExecutionFailed {
+                reason: "gated-residual projection weight does not match its input".into(),
+            };
+            let residual = executor.input_tensor(invocation, 0)?;
+            let norm = executor.input_tensor(invocation, 1)?;
+            let normed = operator_semantics::gated_residual_normalize(&residual, &norm, config)
+                .map_err(KernelError::from)?;
+            let mut low = self
+                .project(executor, &normed, id(2))
+                .ok_or_else(shape_error)??;
+            operator_semantics::gated_residual_activate(&mut low.data, config);
+            let up = self
+                .project(executor, &low, id(3))
+                .ok_or_else(shape_error)??;
+            let mixed = operator_semantics::gated_residual_mix(&normed, &up, config)
+                .map_err(KernelError::from)?;
+            let mut outputs = vec![mixed];
+            if invocation.inputs.len() == 5 {
+                let injected = self
+                    .project(executor, &normed, id(4))
+                    .ok_or_else(shape_error)??;
+                if injected.shape != [normed.shape[0], config.hc_count as u64] {
+                    return Err(shape_error());
+                }
+                outputs.push(operator_semantics::gated_residual_write_weights(
+                    &injected, config,
+                ));
+            }
+            Ok(outputs)
+        })())
+    }
+
     /// `gated-delta-mixer` (`support-qwen38-flash-next`): the four input
     /// projections and the output projection as this Provider's dense
-    /// matmuls (compact weights read in place, across the pool), everything
-    /// between them as the shared semantics compute it
-    /// (`gated_delta_mixer_from_projections`). `None` hands a form it does
-    /// not handle (a packed projection weight) to the Reference kernel.
+    /// matmuls (packed or compact weights read in place, across the pool),
+    /// everything between them as the shared semantics compute it
+    /// (`gated_delta_mixer_from_projections`).
     fn gated_delta_mixer(
         &self,
         executor: &ReferenceCpuExecutor,
@@ -1625,12 +1681,6 @@ impl NativeState {
             return None;
         }
         let id = |index: usize| &invocation.inputs[index].resource.id;
-        if [3, 4, 5, 6, 11]
-            .iter()
-            .any(|&index| self.weight(id(index)).is_some())
-        {
-            return None;
-        }
         Some((|| {
             let config =
                 operator_semantics::gated_delta_mixer_from_attributes(&invocation.attributes)
@@ -1706,6 +1756,7 @@ impl PackedWeights for NativeState {
     ) -> Option<Result<Vec<HostTensor>, KernelError>> {
         match invocation.kernel.name.as_str() {
             "gated-delta-mixer" => self.gated_delta_mixer(executor, invocation),
+            "gated-residual" => self.gated_residual(executor, invocation),
             _ => None,
         }
     }

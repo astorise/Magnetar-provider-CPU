@@ -3689,6 +3689,110 @@ fn q2_0_avx2_kernel_matches_the_generic_kernel_and_the_dequantized_product() {
     }
 }
 
+/// The experimental kernel techniques (`quant::techniques`) keep the values:
+/// the unsigned-code `Q2_0` kernel, the prefetch and the scalar grid loads
+/// give the default kernels' values, and the 256-value activation blocks of
+/// the `IQ2_XXS`/`IQ2_S` kernel give the dequantized weights' product with
+/// the activations rounded as that kernel rounds them.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn strata_techniques_keep_the_kernels_values() {
+    use quant::techniques::{
+        IQ_Q8K, PREFETCH, Q2_0_UNSIGNED, REGISTERS, REGISTERS_EXACT, SCALAR_GRID,
+    };
+    if simd_level() < SimdLevel::Avx2 {
+        return;
+    }
+    for (format, rows, k) in [
+        (PackedWeightFormat::Q2_0, 33_u64, 640_u64),
+        (PackedWeightFormat::Q2_0, 9, 2560),
+        (PackedWeightFormat::Iq2S, 17, 2560),
+        (PackedWeightFormat::Iq2Xxs, 17, 2560),
+        (PackedWeightFormat::Iq2S, 5, 512),
+    ] {
+        for m in [1_u64, 3] {
+            let weight = packed(format, rows, k, true, 900 + k as u32);
+            let a = activations(m, k, 910 + m as u32);
+            let quantized = quant::quantize_rows(&a.data);
+            let reader = quant::RunReader::new(&weight);
+            let acts = quant::Activations {
+                rows: &a.data,
+                quantized: Some(&quantized),
+                m: m as usize,
+                k: k as usize,
+            };
+            let count = rows as usize;
+            let shape = vec![m, count as u64];
+            let run = |mask: u32| {
+                let mut out = vec![0.0_f32; m as usize * count];
+                quant::techniques::with(mask, || {
+                    quant::matmul_columns(&reader, &acts, 0, count, &mut out)
+                });
+                out
+            };
+            let base = run(0);
+            let masks: &[u32] = if format == PackedWeightFormat::Q2_0 {
+                &[Q2_0_UNSIGNED, PREFETCH, Q2_0_UNSIGNED | PREFETCH]
+            } else {
+                &[
+                    PREFETCH,
+                    SCALAR_GRID,
+                    PREFETCH | SCALAR_GRID,
+                    REGISTERS_EXACT,
+                    REGISTERS_EXACT | PREFETCH | SCALAR_GRID,
+                ]
+            };
+            for &mask in masks {
+                assert_close(
+                    &HostTensor::new(shape.clone(), run(mask)).unwrap(),
+                    &HostTensor::new(shape.clone(), base.clone()).unwrap(),
+                    &format!(
+                        "{format:?} {m}x{k}x{rows}, techniques {mask}: against the default kernel"
+                    ),
+                );
+            }
+            if format != PackedWeightFormat::Q2_0 && m == 1 {
+                // Same operations in the same order: the same bits.
+                assert_eq!(
+                    run(REGISTERS_EXACT),
+                    base,
+                    "{format:?} {m}x{k}x{rows}: the register kernel keeps the bits"
+                );
+            }
+            if format != PackedWeightFormat::Q2_0 {
+                let (values, scales) = quant::quantize_q8k(&a.data, k as usize);
+                let rounded: Vec<f32> = values
+                    .iter()
+                    .enumerate()
+                    .map(|(at, &value)| f32::from(value) * scales[at / 256])
+                    .collect();
+                let dense = weight.dequantize();
+                let expected = matmul(
+                    &HostTensor::new(vec![m, k], rounded).unwrap(),
+                    &dense,
+                    false,
+                    false,
+                )
+                .unwrap();
+                for mask in [
+                    IQ_Q8K,
+                    IQ_Q8K | PREFETCH | SCALAR_GRID,
+                    IQ_Q8K | REGISTERS,
+                    IQ_Q8K | REGISTERS | PREFETCH | SCALAR_GRID,
+                ] {
+                    assert_close(
+                        &HostTensor::new(shape.clone(), run(mask)).unwrap(),
+                        &expected,
+                        &format!(
+                            "{format:?} {m}x{k}x{rows}, techniques {mask}: against the dequantized product"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// S1 of `explore-component-kernel-ir-and-device-routing`: what the node's
 /// CPUs could absorb of a decode step's expert misses. It times the three
 /// matrices of a routed expert at the real export's shapes (gate and up

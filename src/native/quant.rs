@@ -487,6 +487,43 @@ pub fn matmul_columns(
     dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 }
 
+/// [`matmul_columns`] through the generic AVX2 kernel, which decodes each run
+/// and is what a format without a specialized kernel runs: the oracle of the
+/// specialized kernels and the "before" of a benchmark. The caller checked
+/// AVX2, FMA and F16C (`simd_level`) and quantized the activations.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn matmul_columns_generic(
+    reader: &RunReader<'_>,
+    activations: &Activations<'_>,
+    first: usize,
+    count: usize,
+    out: &mut [f32],
+) {
+    let quantized = activations
+        .quantized
+        .expect("the generic AVX2 kernel reads int8 activations");
+    macro_rules! dispatch {
+        ($($code:literal),*) => {
+            match reader.code {
+                // SAFETY: the caller checked AVX2, FMA and F16C.
+                $($code => unsafe {
+                    columns_avx2::<$code>(
+                        reader,
+                        quantized,
+                        activations.m,
+                        activations.k,
+                        first,
+                        count,
+                        out,
+                    )
+                },)*
+                _ => unreachable!("format codes are below 16"),
+            }
+        };
+    }
+    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+}
+
 /// [`matmul_columns`] for format code `F`.
 fn columns<const F: u8>(
     reader: &RunReader<'_>,
@@ -544,6 +581,10 @@ fn columns<const F: u8>(
                 }
                 PackedWeightFormat::Q4_0 => {
                     columns_iq4nl_avx2(reader, quantized, m, k, first, count, out, &Q4_0_VALUES);
+                    true
+                }
+                PackedWeightFormat::Q2_0 => {
+                    columns_q20_avx2(reader, quantized, m, k, first, count, out);
                     true
                 }
                 PackedWeightFormat::Iq2Xxs
@@ -1225,6 +1266,81 @@ unsafe fn columns_iq_grid_avx2<const F: u8>(
                     *lanes = _mm256_fmadd_ps(sums, _mm256_mul_ps(scales, da), *lanes);
                 }
             }
+        }
+        for r in 0..m {
+            out[r * count + c] = hsum(acc[r]);
+        }
+    }
+}
+
+/// Specialized `Q2_0` (every routed expert's down projection of the
+/// Qwen3.8-Flash-Next export): a block is 64 values in 18 bytes, an `f16`
+/// scale then 16 bytes of 2-bit codes, value `j` in byte `j / 4` at bit
+/// `2 (j % 4)` and meaning `(code - 1) d`. A block's 16 code bytes are split
+/// into their four bit planes and interleaved back into two runs of signed
+/// bytes with unpacks, instead of the decoder's 32 scalar extractions a run;
+/// the products are those of the signed accumulator the other grids use.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn columns_q20_avx2(
+    reader: &RunReader<'_>,
+    quantized: &QuantizedRows,
+    m: usize,
+    k: usize,
+    first: usize,
+    count: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    const BLOCK: usize = 18;
+    let runs = k / RUN;
+    let mut acc = vec![_mm256_setzero_ps(); m];
+    let three = _mm_set1_epi8(3);
+    let one = _mm256_set1_epi8(1);
+    for c in 0..count {
+        acc.iter_mut()
+            .for_each(|lanes| *lanes = _mm256_setzero_ps());
+        let row = &reader.bytes[(first + c) * reader.row_bytes..][..reader.row_bytes];
+        for (b, block) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
+            let d = half_f16c(block, 0);
+            // SAFETY: a block holds its 16 code bytes after the scale.
+            let bytes = unsafe { _mm_loadu_si128(block.as_ptr().add(2).cast()) };
+            let plane0 = _mm_and_si128(bytes, three);
+            let plane1 = _mm_and_si128(_mm_srli_epi16::<2>(bytes), three);
+            let plane2 = _mm_and_si128(_mm_srli_epi16::<4>(bytes), three);
+            let plane3 = _mm_and_si128(_mm_srli_epi16::<6>(bytes), three);
+            // The planes interleaved in pairs (`p0 p1` and `p2 p3` for each
+            // code byte), then the pairs: four consecutive codes per code
+            // byte, in value order. The low halves are run 0 (code bytes 0
+            // to 7), the high halves run 1.
+            let low01 = _mm_unpacklo_epi8(plane0, plane1);
+            let high01 = _mm_unpackhi_epi8(plane0, plane1);
+            let low23 = _mm_unpacklo_epi8(plane2, plane3);
+            let high23 = _mm_unpackhi_epi8(plane2, plane3);
+            let run0 = _mm256_set_m128i(
+                _mm_unpackhi_epi16(low01, low23),
+                _mm_unpacklo_epi16(low01, low23),
+            );
+            let run1 = _mm256_set_m128i(
+                _mm_unpackhi_epi16(high01, high23),
+                _mm_unpacklo_epi16(high01, high23),
+            );
+            accumulate_signed(
+                _mm256_sub_epi8(run0, one),
+                d,
+                quantized,
+                runs,
+                2 * b,
+                &mut acc,
+            );
+            accumulate_signed(
+                _mm256_sub_epi8(run1, one),
+                d,
+                quantized,
+                runs,
+                2 * b + 1,
+                &mut acc,
+            );
         }
         for r in 0..m {
             out[r * count + c] = hsum(acc[r]);

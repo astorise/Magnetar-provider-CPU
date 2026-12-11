@@ -3635,3 +3635,313 @@ fn expert_tables_follow_the_packed_weights_setting_and_release() {
     assert!(keeping.state.expert_table(&id).is_none());
     assert!(keeping.read_tensor_value(&id).is_none());
 }
+
+/// The specialized `Q2_0` kernel (the down projection of every routed expert
+/// of the Qwen3.8-Flash-Next export) gives the generic decoding kernel's
+/// values, and the dequantized product's, at the export's two shapes, a
+/// block's two runs and several activation rows, from a column other than 0.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn q2_0_avx2_kernel_matches_the_generic_kernel_and_the_dequantized_product() {
+    if simd_level() < SimdLevel::Avx2 {
+        return;
+    }
+    for (m, rows, k, first) in [
+        (1_u64, 17_u64, 64_u64, 0_usize),
+        (1, 33, 640, 3),
+        (3, 9, 640, 0),
+        (2, 5, 2560, 1),
+        (1, 64, 128, 0),
+    ] {
+        let weight = packed(PackedWeightFormat::Q2_0, rows, k, true, 700 + k as u32);
+        let a = activations(m, k, 710 + m as u32);
+        let quantized = quant::quantize_rows(&a.data);
+        let reader = quant::RunReader::new(&weight);
+        let acts = quant::Activations {
+            rows: &a.data,
+            quantized: Some(&quantized),
+            m: m as usize,
+            k: k as usize,
+        };
+        let count = rows as usize - first;
+        let mut fast = vec![0.0_f32; m as usize * count];
+        let mut generic = vec![0.0_f32; m as usize * count];
+        quant::matmul_columns(&reader, &acts, first, count, &mut fast);
+        quant::matmul_columns_generic(&reader, &acts, first, count, &mut generic);
+        let shape = vec![m, count as u64];
+        assert_close(
+            &HostTensor::new(shape.clone(), fast.clone()).unwrap(),
+            &HostTensor::new(shape.clone(), generic).unwrap(),
+            &format!("Q2_0 {m}x{k}x{rows}, first {first}: specialized against generic"),
+        );
+        let dense = weight.dequantize();
+        let expected = matmul(&int8_rounded(&a), &dense, false, false).unwrap();
+        let expected: Vec<f32> = (0..m as usize)
+            .flat_map(|r| {
+                expected.data[r * rows as usize + first..(r + 1) * rows as usize].to_vec()
+            })
+            .collect();
+        assert_close(
+            &HostTensor::new(shape.clone(), fast).unwrap(),
+            &HostTensor::new(shape, expected).unwrap(),
+            &format!("Q2_0 {m}x{k}x{rows}, first {first}: against the dequantized product"),
+        );
+    }
+}
+
+/// S1 of `explore-component-kernel-ir-and-device-routing`: what the node's
+/// CPUs could absorb of a decode step's expert misses. It times the three
+/// matrices of a routed expert at the real export's shapes (gate and up
+/// `[640, 2560]` in `IQ2_S` for 34 layers, `IQ2_XXS` for 11 and `IQ1_M` for 3,
+/// down `[2560, 640]` in `Q2_0` for all 48), one activation row (a decode
+/// step), with the matrices cold (192 distinct ones, about 100 MB, read in
+/// turn, as a miss served from the page cache is) and hot (one matrix
+/// repeated, the compute bound), on 1, 2 and 3 threads, and with one more
+/// thread spinning as the step's host thread does while it waits for the
+/// Device. The random weights make the values meaningless and the times
+/// right: the kernels' work does not depend on the values. Run with
+/// `--release --ignored --nocapture` on the node the lane is meant for.
+#[test]
+#[ignore = "diagnostic: allocates about 400 MB and runs for about a minute; run with --release on the node it measures"]
+#[cfg(target_arch = "x86_64")]
+fn s1_expert_matrix_costs() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    if simd_level() < SimdLevel::Avx2 {
+        return;
+    }
+    fn text(path: &str) -> String {
+        std::fs::read_to_string(path)
+            .map(|text| text.trim().replace('\n', " | "))
+            .unwrap_or_else(|_| "unavailable".to_string())
+    }
+    fn throttled() -> (u64, u64) {
+        let stat = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").unwrap_or_default();
+        let field = |name: &str| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        (field("nr_throttled"), field("throttled_usec"))
+    }
+    let model = std::fs::read_to_string("/proc/cpuinfo")
+        .unwrap_or_default()
+        .lines()
+        .find(|line| line.starts_with("model name"))
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default();
+    println!("s1 machine: {model}");
+    println!(
+        "s1 machine: available_parallelism {}, cpu.max {}",
+        std::thread::available_parallelism().map_or(0, |count| count.get()),
+        text("/sys/fs/cgroup/cpu.max")
+    );
+    println!("s1 machine: loadavg {}", text("/proc/loadavg"));
+    let throttled_before = throttled();
+
+    struct Kind {
+        name: &'static str,
+        rows: u64,
+        k: u64,
+        weights: Vec<PackedWeight>,
+        input: Vec<f32>,
+        quantized: quant::QuantizedRows,
+    }
+    let pool = 192_usize;
+    let kinds: Vec<Kind> = [
+        ("IQ2_S gate/up", PackedWeightFormat::Iq2S, 640_u64, 2560_u64),
+        ("IQ2_XXS gate/up", PackedWeightFormat::Iq2Xxs, 640, 2560),
+        ("IQ1_M gate/up", PackedWeightFormat::Iq1M, 640, 2560),
+        ("Q2_0 down", PackedWeightFormat::Q2_0, 2560, 640),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(at, (name, format, rows, k))| {
+        let weights = (0..pool)
+            .map(|i| packed(format, rows, k, true, 5000 + 1000 * at as u32 + i as u32))
+            .collect();
+        let input = activations(1, k, 9000 + at as u32).data;
+        let quantized = quant::quantize_rows(&input);
+        Kind {
+            name,
+            rows,
+            k,
+            weights,
+            input,
+            quantized,
+        }
+    })
+    .collect();
+    let bytes: Vec<usize> = kinds
+        .iter()
+        .map(|kind| kind.weights[0].bytes().len())
+        .collect();
+    println!(
+        "s1 shapes: bytes per matrix {}",
+        kinds
+            .iter()
+            .zip(&bytes)
+            .map(|(kind, bytes)| format!("{} {bytes}", kind.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // The wall seconds of `threads` threads each making `passes` passes over
+    // its share of the matrices, with `spinners` threads spinning meanwhile.
+    let run = |kind: &Kind, threads: usize, generic: bool, spinners: usize, hot: bool| -> f64 {
+        let readers: Vec<quant::RunReader<'_>> =
+            kind.weights.iter().map(quant::RunReader::new).collect();
+        let acts = quant::Activations {
+            rows: &kind.input,
+            quantized: Some(&kind.quantized),
+            m: 1,
+            k: kind.k as usize,
+        };
+        let (readers, acts) = (&readers, &acts);
+        let (share, passes) = (pool / threads, if hot { 12 } else { 6 });
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let spinning: Vec<_> = (0..spinners)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    })
+                })
+                .collect();
+            let start = Instant::now();
+            let workers: Vec<_> = (0..threads)
+                .map(|t| {
+                    scope.spawn(move || {
+                        let mut out = vec![0.0_f32; kind.rows as usize];
+                        let mut sink = 0.0_f32;
+                        for _ in 0..passes {
+                            for i in 0..share {
+                                let index = if hot { t } else { t + i * threads };
+                                if generic {
+                                    quant::matmul_columns_generic(
+                                        &readers[index],
+                                        acts,
+                                        0,
+                                        kind.rows as usize,
+                                        &mut out,
+                                    );
+                                } else {
+                                    quant::matmul_columns(
+                                        &readers[index],
+                                        acts,
+                                        0,
+                                        kind.rows as usize,
+                                        &mut out,
+                                    );
+                                }
+                                sink += out[0];
+                            }
+                        }
+                        std::hint::black_box(sink);
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            let wall = start.elapsed().as_secs_f64();
+            stop.store(true, Ordering::Relaxed);
+            for spinner in spinning {
+                spinner.join().unwrap();
+            }
+            wall
+        })
+    };
+    // Microseconds one thread takes a matrix: the median and the best of
+    // five timed runs after one warm-up.
+    let measure = |kind: &Kind, threads: usize, generic: bool, spinners: usize, hot: bool| {
+        run(kind, threads, generic, spinners, hot);
+        let per_matrix = (pool / threads) as f64 * if hot { 12.0 } else { 6.0 };
+        let mut micros: Vec<f64> = (0..5)
+            .map(|_| run(kind, threads, generic, spinners, hot) * 1e6 / per_matrix)
+            .collect();
+        micros.sort_by(f64::total_cmp);
+        (micros[2], micros[0])
+    };
+
+    println!(
+        "s1 table: kernel | memory | threads | spinning | us per matrix per thread (median, best) | matrices per second in all"
+    );
+    // The cold numbers of the specialized kernels by thread count, for the summary.
+    let mut cold = [[0.0_f64; 4]; 4];
+    for (at, kind) in kinds.iter().enumerate() {
+        for (generic, hot, threads, spinners) in [
+            (false, false, 1, 0),
+            (false, false, 2, 0),
+            (false, false, 3, 0),
+            (false, false, 2, 1),
+            (false, true, 1, 0),
+            (true, false, 1, 0),
+        ] {
+            let (median, best) = measure(kind, threads, generic, spinners, hot);
+            println!(
+                "s1 row: {} | {} | {} | {} | {} | {median:.1}, {best:.1} | {:.0}",
+                kind.name,
+                if hot { "hot" } else { "cold" },
+                threads,
+                spinners,
+                if generic {
+                    "generic decoder"
+                } else {
+                    "specialized"
+                },
+                threads as f64 * 1e6 / median
+            );
+            if !generic && !hot {
+                let column = match (threads, spinners) {
+                    (1, 0) => Some(0),
+                    (2, 0) => Some(1),
+                    (3, 0) => Some(2),
+                    (2, 1) => Some(3),
+                    _ => None,
+                };
+                if let Some(column) = column {
+                    cold[at][column] = median / threads as f64;
+                }
+            }
+        }
+    }
+    let after = throttled();
+    println!(
+        "s1 machine: cpu.stat during the run: {} throttled periods, {} us throttled",
+        after.0 - throttled_before.0,
+        after.1 - throttled_before.1
+    );
+
+    // An expert is its gate, its up and its down; the export's layers use
+    // IQ2_S (34), IQ2_XXS (11) and IQ1_M (3) for gate and up.
+    println!(
+        "s1 summary: a routed expert's three matrices, the layers' mix of the export (34 IQ2_S, 11 IQ2_XXS, 3 IQ1_M of 48)"
+    );
+    for (column, label) in [
+        "1 thread",
+        "2 threads",
+        "3 threads",
+        "2 threads and a spinning one",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, x, m, q) = (
+            cold[0][column],
+            cold[1][column],
+            cold[2][column],
+            cold[3][column],
+        );
+        let micros = (34.0 * (2.0 * s + q) + 11.0 * (2.0 * x + q) + 3.0 * (2.0 * m + q)) / 48.0;
+        // A decode step on the Device takes 40 ms when every expert is resident.
+        let experts = 40_000.0 / micros;
+        println!(
+            "s1 summary: {label}: {micros:.0} us an expert in all, {experts:.0} experts or {:.0} matrices in a 40 ms step, {:.0} % of the 311 matrices a step misses on one GPU with the 16 GiB tier",
+            3.0 * experts,
+            100.0 * 3.0 * experts / 311.0
+        );
+    }
+}

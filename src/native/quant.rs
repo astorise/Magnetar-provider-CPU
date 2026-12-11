@@ -584,7 +584,21 @@ fn columns<const F: u8>(
                     true
                 }
                 PackedWeightFormat::Q2_0 => {
-                    columns_q20_avx2(reader, quantized, m, k, first, count, out);
+                    let mask = techniques::mask();
+                    if mask & techniques::Q2_0_UNSIGNED != 0 {
+                        columns_q20_unsigned_avx2(
+                            reader,
+                            quantized,
+                            m,
+                            k,
+                            first,
+                            count,
+                            out,
+                            mask & techniques::PREFETCH != 0,
+                        );
+                    } else {
+                        columns_q20_avx2(reader, quantized, m, k, first, count, out);
+                    }
                     true
                 }
                 PackedWeightFormat::Iq2Xxs
@@ -592,7 +606,50 @@ fn columns<const F: u8>(
                 | PackedWeightFormat::Iq2S
                 | PackedWeightFormat::Iq3Xxs
                 | PackedWeightFormat::Iq3S => {
-                    columns_iq_grid_avx2::<F>(reader, quantized, m, k, first, count, out);
+                    let mask = techniques::mask();
+                    let (prefetch, scalar) = (
+                        mask & techniques::PREFETCH != 0,
+                        mask & techniques::SCALAR_GRID != 0,
+                    );
+                    if mask & techniques::IQ_Q8K != 0
+                        && matches!(
+                            FORMATS[F as usize],
+                            PackedWeightFormat::Iq2Xxs | PackedWeightFormat::Iq2S
+                        )
+                    {
+                        if m == 1 && mask & techniques::REGISTERS != 0 {
+                            columns_iq_q8k_row1_avx2::<F>(
+                                reader,
+                                activations.rows,
+                                k,
+                                first,
+                                count,
+                                out,
+                                prefetch,
+                                scalar,
+                            );
+                        } else {
+                            columns_iq_q8k_avx2::<F>(
+                                reader,
+                                activations.rows,
+                                m,
+                                k,
+                                first,
+                                count,
+                                out,
+                                prefetch,
+                                scalar,
+                            );
+                        }
+                    } else if m == 1 && mask & techniques::REGISTERS_EXACT != 0 {
+                        columns_iq_grid_row1_avx2::<F>(
+                            reader, quantized, k, first, count, out, prefetch, scalar,
+                        );
+                    } else {
+                        columns_iq_grid_avx2::<F>(
+                            reader, quantized, m, k, first, count, out, prefetch, scalar,
+                        );
+                    }
                     true
                 }
                 _ => false,
@@ -985,6 +1042,72 @@ unsafe fn columns_q6k_avx2(
     }
 }
 
+/// Experimental kernel techniques (a diagnostic, read from
+/// `MAGNETAR_CPU_KERNEL_TECHNIQUES` once; 0, the default, is the kernels as
+/// they were). The bits, each a technique of Strata's CPU kernels that the
+/// `s1_expert_matrix_costs` benchmark measures one by one:
+///
+/// * `1`: `Q2_0` codes used unsigned (0 to 3) against the activations, the
+///   `-1` offset taken out at the end from the activation sums, instead of
+///   made signed code by code;
+/// * `2`: `IQ2_XXS` and `IQ2_S` with the sub-block scales applied in integers
+///   and one float step a 256-value block, over activations quantized by 256
+///   values (one scale a block) instead of 32. This one changes the values
+///   (the activations are rounded more coarsely), so it is a measurement
+///   until the tolerance of a CPU lane is declared;
+/// * `4`: the next rows of a weight prefetched a fixed distance ahead;
+/// * `8`: the `IQ2_XXS`/`IQ2_S` grid entries read with scalar loads, not a
+///   hardware gather;
+/// * `16`: with `2`, one activation row (a decode step's token) runs in a
+///   kernel that keeps its accumulators in registers, reads `IQ2_S` signs
+///   and scales without the generic per-run decoder and applies the signs
+///   with one `vpsignb`;
+/// * `32`: the per-32 kernel (the activations' own quantization, so the same
+///   bits as without) keeps one activation row's accumulator in a register.
+#[cfg(target_arch = "x86_64")]
+pub mod techniques {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    pub const Q2_0_UNSIGNED: u32 = 1;
+    pub const IQ_Q8K: u32 = 2;
+    pub const PREFETCH: u32 = 4;
+    pub const SCALAR_GRID: u32 = 8;
+    pub const REGISTERS: u32 = 16;
+    pub const REGISTERS_EXACT: u32 = 32;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// The techniques in force on this thread.
+    pub fn mask() -> u32 {
+        if let Some(mask) = OVERRIDE.with(Cell::get) {
+            return mask;
+        }
+        static MASK: OnceLock<u32> = OnceLock::new();
+        *MASK.get_or_init(|| {
+            std::env::var("MAGNETAR_CPU_KERNEL_TECHNIQUES")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0)
+        })
+    }
+
+    /// Runs `body` with `mask` in force on this thread (for tests).
+    pub fn with<R>(mask: u32, body: impl FnOnce() -> R) -> R {
+        let before = OVERRIDE.with(|cell| cell.replace(Some(mask)));
+        let result = body();
+        OVERRIDE.with(|cell| cell.set(before));
+        result
+    }
+}
+
+/// How far ahead of the row being read the next ones are prefetched, in
+/// bytes.
+#[cfg(target_arch = "x86_64")]
+const PREFETCH_AHEAD: usize = 2048;
+
 /// The sum of an AVX2 register's eight f32 lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1153,8 +1276,30 @@ unsafe fn iq_grid_gather(
     format: PackedWeightFormat,
     block: &[u8],
     run: usize,
+    scalar: bool,
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
+    if scalar {
+        // Four scalar loads into one register, as ggml and Strata read the
+        // grids, instead of the hardware gather.
+        match format {
+            PackedWeightFormat::Iq2Xxs => {
+                let at = 2 + 8 * run;
+                let g = |l: usize| IQ2XXS_GRID[usize::from(block[at + l])] as i64;
+                return _mm256_set_epi64x(g(3), g(2), g(1), g(0));
+            }
+            PackedWeightFormat::Iq2S => {
+                let high = u32::from(block[66 + run]);
+                let g = |l: usize| {
+                    let index = usize::from(block[2 + 4 * run + l])
+                        | (((high >> (2 * l)) & 3) << 8) as usize;
+                    IQ2S_GRID[index] as i64
+                };
+                return _mm256_set_epi64x(g(3), g(2), g(1), g(0));
+            }
+            _ => {}
+        }
+    }
     let bytes4 =
         |at: usize| _mm_cvtsi32_si128(i32::from_le_bytes(block[at..at + 4].try_into().unwrap()));
     let bytes8 =
@@ -1206,6 +1351,7 @@ unsafe fn iq_grid_gather(
 /// 16-value scales applied per half register.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn columns_iq_grid_avx2<const F: u8>(
     reader: &RunReader<'_>,
     quantized: &QuantizedRows,
@@ -1214,6 +1360,8 @@ unsafe fn columns_iq_grid_avx2<const F: u8>(
     first: usize,
     count: usize,
     out: &mut [f32],
+    prefetch: bool,
+    scalar_grid: bool,
 ) {
     use std::arch::x86_64::*;
     let format = FORMATS[F as usize];
@@ -1234,11 +1382,15 @@ unsafe fn columns_iq_grid_avx2<const F: u8>(
         let row = &reader.bytes[(first + c) * reader.row_bytes..][..reader.row_bytes];
         for b in 0..blocks {
             let block = &row[b * block_bytes..][..block_bytes];
+            if prefetch {
+                // A prefetch hint never faults, whatever the address.
+                _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().wrapping_add(PREFETCH_AHEAD).cast());
+            }
             let d = half_f16c(block, 0);
             for run in 0..8 {
                 let (signs, scale) = iq_signs_scale(format, block, run, d);
                 // SAFETY: AVX2 is enabled for this function.
-                let magnitudes = unsafe { iq_grid_gather(format, block, run) };
+                let magnitudes = unsafe { iq_grid_gather(format, block, run, scalar_grid) };
                 let sign_bytes =
                     _mm256_shuffle_epi8(_mm256_set1_epi32(i32::from_le_bytes(signs)), spread);
                 // 0xFF where the value is negative, 0 elsewhere.
@@ -1270,6 +1422,74 @@ unsafe fn columns_iq_grid_avx2<const F: u8>(
         for r in 0..m {
             out[r * count + c] = hsum(acc[r]);
         }
+    }
+}
+
+/// [`columns_iq_grid_avx2`] for one activation row, with the same floating
+/// point operations in the same order (so the same bits): the accumulator is
+/// one register, not an element of a `Vec` that a run of 32 values turns into
+/// a store and a load on the dependent chain.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn columns_iq_grid_row1_avx2<const F: u8>(
+    reader: &RunReader<'_>,
+    quantized: &QuantizedRows,
+    k: usize,
+    first: usize,
+    count: usize,
+    out: &mut [f32],
+    prefetch: bool,
+    scalar_grid: bool,
+) {
+    use std::arch::x86_64::*;
+    let format = FORMATS[F as usize];
+    let block_bytes = format.block_bytes() as usize;
+    let (runs, blocks) = (k / RUN, k / 256);
+    let values = quantized.values.as_ptr();
+    let spread = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let ones = _mm256_set1_epi16(1);
+    debug_assert!(quantized.scales.len() >= runs);
+    for c in 0..count {
+        let row = &reader.bytes[(first + c) * reader.row_bytes..][..reader.row_bytes];
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..blocks {
+            let block = &row[b * block_bytes..][..block_bytes];
+            if prefetch {
+                // A prefetch hint never faults, whatever the address.
+                _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().wrapping_add(PREFETCH_AHEAD).cast());
+            }
+            let d = half_f16c(block, 0);
+            for run in 0..8 {
+                let (signs, scale) = iq_signs_scale(format, block, run, d);
+                // SAFETY: AVX2 is enabled for this function.
+                let magnitudes = unsafe { iq_grid_gather(format, block, run, scalar_grid) };
+                let sign_bytes =
+                    _mm256_shuffle_epi8(_mm256_set1_epi32(i32::from_le_bytes(signs)), spread);
+                let negative = _mm256_cmpeq_epi8(_mm256_and_si256(sign_bytes, bits), bits);
+                let u = b * 8 + run;
+                let scales =
+                    if matches!(format, PackedWeightFormat::Iq2Xs | PackedWeightFormat::Iq2S) {
+                        _mm256_set_m128(_mm_set1_ps(scale[1]), _mm_set1_ps(scale[0]))
+                    } else {
+                        _mm256_set1_ps(scale[0])
+                    };
+                // SAFETY: each quantized block holds 32 values.
+                let x = unsafe { _mm256_loadu_si256(values.add(u * RUN).cast()) };
+                let x = _mm256_sub_epi8(_mm256_xor_si256(x, negative), negative);
+                let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(
+                    _mm256_maddubs_epi16(magnitudes, x),
+                    ones,
+                ));
+                let da = _mm256_set1_ps(quantized.scales[u]);
+                acc = _mm256_fmadd_ps(sums, _mm256_mul_ps(scales, da), acc);
+            }
+        }
+        out[c] = hsum(acc);
     }
 }
 
@@ -1346,6 +1566,297 @@ unsafe fn columns_q20_avx2(
             out[r * count + c] = hsum(acc[r]);
         }
     }
+}
+
+/// `Q2_0` with the codes kept unsigned (0 to 3): `vpmaddubsw` takes them
+/// against the signed activations as they are, and the `-1` offset of every
+/// code comes out at the end as `d * scale * sum(activations)` of each run
+/// (the sums `quantize_rows` keeps), where [`columns_q20_avx2`] subtracts 1
+/// from every code byte and takes a sign pass over every run. The products
+/// are exact in `i16` (a pair is at most `2 * 3 * 127`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn columns_q20_unsigned_avx2(
+    reader: &RunReader<'_>,
+    quantized: &QuantizedRows,
+    m: usize,
+    k: usize,
+    first: usize,
+    count: usize,
+    out: &mut [f32],
+    prefetch: bool,
+) {
+    use std::arch::x86_64::*;
+    const BLOCK: usize = 18;
+    let runs = k / RUN;
+    let values = quantized.values.as_ptr();
+    let mut acc = vec![_mm256_setzero_ps(); m];
+    let mut offset = vec![0.0_f32; m];
+    let three = _mm_set1_epi8(3);
+    let ones = _mm256_set1_epi16(1);
+    for c in 0..count {
+        acc.iter_mut()
+            .for_each(|lanes| *lanes = _mm256_setzero_ps());
+        offset.iter_mut().for_each(|value| *value = 0.0);
+        let row = &reader.bytes[(first + c) * reader.row_bytes..][..reader.row_bytes];
+        for (b, block) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
+            if prefetch {
+                // A prefetch hint never faults, whatever the address.
+                _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().wrapping_add(PREFETCH_AHEAD).cast());
+            }
+            let d = half_f16c(block, 0);
+            // SAFETY: a block holds its 16 code bytes after the scale.
+            let bytes = unsafe { _mm_loadu_si128(block.as_ptr().add(2).cast()) };
+            let plane0 = _mm_and_si128(bytes, three);
+            let plane1 = _mm_and_si128(_mm_srli_epi16::<2>(bytes), three);
+            let plane2 = _mm_and_si128(_mm_srli_epi16::<4>(bytes), three);
+            let plane3 = _mm_and_si128(_mm_srli_epi16::<6>(bytes), three);
+            let low01 = _mm_unpacklo_epi8(plane0, plane1);
+            let high01 = _mm_unpackhi_epi8(plane0, plane1);
+            let low23 = _mm_unpacklo_epi8(plane2, plane3);
+            let high23 = _mm_unpackhi_epi8(plane2, plane3);
+            let run0 = _mm256_set_m128i(
+                _mm_unpackhi_epi16(low01, low23),
+                _mm_unpacklo_epi16(low01, low23),
+            );
+            let run1 = _mm256_set_m128i(
+                _mm_unpackhi_epi16(high01, high23),
+                _mm_unpacklo_epi16(high01, high23),
+            );
+            for (u, codes) in [(2 * b, run0), (2 * b + 1, run1)] {
+                for (r, lanes) in acc.iter_mut().enumerate() {
+                    let index = r * runs + u;
+                    // SAFETY: each quantized block holds 32 values.
+                    let x = unsafe { _mm256_loadu_si256(values.add(index * RUN).cast()) };
+                    let sums =
+                        _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(codes, x), ones));
+                    let scale = d * quantized.scales[index];
+                    *lanes = _mm256_fmadd_ps(sums, _mm256_set1_ps(scale), *lanes);
+                    let [low, high] = quantized.sums[index];
+                    offset[r] += scale * (low + high) as f32;
+                }
+            }
+        }
+        for r in 0..m {
+            out[r * count + c] = hsum(acc[r]) - offset[r];
+        }
+    }
+}
+
+/// `IQ2_XXS` and `IQ2_S` as Strata's CPU kernels read them: the activations
+/// quantized by 256 values (one scale a block, `quantize_q8k`), the grid
+/// magnitudes times the sign-carrying activations by `vpmaddubsw`, the
+/// sub-block scales (`2 s + 1`, in 16-bit lanes) applied by `vpmaddwd` and
+/// added in integers over the block's eight runs, and one float step a block
+/// (`d * 0.125 * activation scale`) where [`columns_iq_grid_avx2`] takes one
+/// a run of 32. The accumulated integers stay far inside `i32` (at most
+/// `8 * 2 * 2 * 43 * 127 * 31`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn columns_iq_q8k_avx2<const F: u8>(
+    reader: &RunReader<'_>,
+    rows: &[f32],
+    m: usize,
+    k: usize,
+    first: usize,
+    count: usize,
+    out: &mut [f32],
+    prefetch: bool,
+    scalar_grid: bool,
+) {
+    use std::arch::x86_64::*;
+    let format = FORMATS[F as usize];
+    let block_bytes = format.block_bytes() as usize;
+    let blocks = k / 256;
+    let (values, scales) = quantize_q8k(rows, k);
+    let mut acc = vec![_mm256_setzero_ps(); m];
+    let mut sums = vec![_mm256_setzero_si256(); m];
+    let spread = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    for c in 0..count {
+        acc.iter_mut()
+            .for_each(|lanes| *lanes = _mm256_setzero_ps());
+        let row = &reader.bytes[(first + c) * reader.row_bytes..][..reader.row_bytes];
+        for b in 0..blocks {
+            let block = &row[b * block_bytes..][..block_bytes];
+            if prefetch {
+                // A prefetch hint never faults, whatever the address.
+                _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().wrapping_add(PREFETCH_AHEAD).cast());
+            }
+            let d = half_f16c(block, 0);
+            sums.iter_mut()
+                .for_each(|lanes| *lanes = _mm256_setzero_si256());
+            for run in 0..8 {
+                let (signs, _) = iq_signs_scale(format, block, run, d);
+                let (low, high) = match format {
+                    PackedWeightFormat::Iq2Xxs => {
+                        let scale = (word(block, 6 + 8 * run) >> 28) as i16 * 2 + 1;
+                        (scale, scale)
+                    }
+                    _ => {
+                        let packed = block[74 + run];
+                        (
+                            i16::from(packed & 0xF) * 2 + 1,
+                            i16::from(packed >> 4) * 2 + 1,
+                        )
+                    }
+                };
+                // SAFETY: AVX2 is enabled for this function.
+                let magnitudes = unsafe { iq_grid_gather(format, block, run, scalar_grid) };
+                let sign_bytes =
+                    _mm256_shuffle_epi8(_mm256_set1_epi32(i32::from_le_bytes(signs)), spread);
+                let negative = _mm256_cmpeq_epi8(_mm256_and_si256(sign_bytes, bits), bits);
+                let weights = _mm256_set_m128i(_mm_set1_epi16(high), _mm_set1_epi16(low));
+                for (r, lanes) in sums.iter_mut().enumerate() {
+                    let at = r * k + b * 256 + run * RUN;
+                    // SAFETY: the quantized row holds `k` values.
+                    let x = unsafe { _mm256_loadu_si256(values.as_ptr().add(at).cast()) };
+                    let x = _mm256_sub_epi8(_mm256_xor_si256(x, negative), negative);
+                    let products = _mm256_maddubs_epi16(magnitudes, x);
+                    *lanes = _mm256_add_epi32(*lanes, _mm256_madd_epi16(products, weights));
+                }
+            }
+            for (r, lanes) in acc.iter_mut().enumerate() {
+                let scale = d * 0.125 * scales[r * blocks + b];
+                *lanes =
+                    _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums[r]), _mm256_set1_ps(scale), *lanes);
+            }
+        }
+        for r in 0..m {
+            out[r * count + c] = hsum(acc[r]);
+        }
+    }
+}
+
+/// Both 16-value scales of a half run as `2 s + 1` in 16-bit lanes, indexed by
+/// the scale byte (low nibble: lanes 0-7, high nibble: lanes 8-15).
+#[cfg(target_arch = "x86_64")]
+static SCALE_LANES: [[i16; 16]; 256] = scale_lanes();
+
+#[cfg(target_arch = "x86_64")]
+const fn scale_lanes() -> [[i16; 16]; 256] {
+    let mut table = [[0_i16; 16]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut lane = 0;
+        while lane < 8 {
+            table[byte][lane] = (2 * (byte & 15) + 1) as i16;
+            table[byte][lane + 8] = (2 * (byte >> 4) + 1) as i16;
+            lane += 1;
+        }
+        byte += 1;
+    }
+    table
+}
+
+/// [`columns_iq_q8k_avx2`] for one activation row: the block's integer sum
+/// and the float accumulator live in registers (the general kernel keeps one
+/// per activation row in a `Vec`, which a run of 32 values makes a store and
+/// a load on the dependent chain), `IQ2_S` signs and both scales are read
+/// straight from the block, the scales from a table, and the signs are
+/// applied to the activations by one `vpsignb`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn columns_iq_q8k_row1_avx2<const F: u8>(
+    reader: &RunReader<'_>,
+    rows: &[f32],
+    k: usize,
+    first: usize,
+    count: usize,
+    out: &mut [f32],
+    prefetch: bool,
+    scalar_grid: bool,
+) {
+    use std::arch::x86_64::*;
+    let format = FORMATS[F as usize];
+    let block_bytes = format.block_bytes() as usize;
+    let blocks = k / 256;
+    let (values, scales) = quantize_q8k(rows, k);
+    let spread = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let ones = _mm256_set1_epi8(1);
+    for c in 0..count {
+        let row = &reader.bytes[(first + c) * reader.row_bytes..][..reader.row_bytes];
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..blocks {
+            let block = &row[b * block_bytes..][..block_bytes];
+            if prefetch {
+                // A prefetch hint never faults, whatever the address.
+                _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().wrapping_add(PREFETCH_AHEAD).cast());
+            }
+            let d = half_f16c(block, 0);
+            let mut sum = _mm256_setzero_si256();
+            for run in 0..8 {
+                let (signs, scale_byte) = match format {
+                    PackedWeightFormat::Iq2S => (
+                        [
+                            block[34 + 4 * run],
+                            block[35 + 4 * run],
+                            block[36 + 4 * run],
+                            block[37 + 4 * run],
+                        ],
+                        usize::from(block[74 + run]),
+                    ),
+                    _ => {
+                        let (signs, _) = iq_signs_scale(format, block, run, d);
+                        // The one scale of an `IQ2_XXS` run in both nibbles.
+                        (signs, ((word(block, 6 + 8 * run) >> 28) as usize) * 17)
+                    }
+                };
+                // SAFETY: AVX2 is enabled for this function.
+                let magnitudes = unsafe { iq_grid_gather(format, block, run, scalar_grid) };
+                let sign_bytes =
+                    _mm256_shuffle_epi8(_mm256_set1_epi32(i32::from_le_bytes(signs)), spread);
+                let negative = _mm256_cmpeq_epi8(_mm256_and_si256(sign_bytes, bits), bits);
+                // -1 where the weight is negative, +1 elsewhere.
+                let sign = _mm256_or_si256(negative, ones);
+                // SAFETY: the quantized row holds `k` values and the table
+                // 16 lanes a byte.
+                let x =
+                    unsafe { _mm256_loadu_si256(values.as_ptr().add(b * 256 + run * RUN).cast()) };
+                let weights =
+                    unsafe { _mm256_loadu_si256(SCALE_LANES[scale_byte].as_ptr().cast()) };
+                let products = _mm256_maddubs_epi16(magnitudes, _mm256_sign_epi8(x, sign));
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(products, weights));
+            }
+            let scale = d * 0.125 * scales[b];
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(scale), acc);
+        }
+        out[c] = hsum(acc);
+    }
+}
+
+/// `rows` (row-major, each `k` long, `k` a multiple of 256) quantized by
+/// blocks of 256 values with one scale each: the values and the scales.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn quantize_q8k(rows: &[f32], k: usize) -> (Vec<i8>, Vec<f32>) {
+    let mut values = vec![0_i8; rows.len()];
+    let mut scales = Vec::with_capacity(rows.len() / 256);
+    for (block, out) in rows
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .zip(values.as_chunks_mut::<256>().0.iter_mut())
+    {
+        let amax = block.iter().fold(0.0_f32, |max, x| max.max(x.abs()));
+        let d = amax / 127.0;
+        let inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
+        for (value, slot) in block.iter().zip(out.iter_mut()) {
+            *slot = (value * inverse).round().clamp(-127.0, 127.0) as i8;
+        }
+        scales.push(d);
+    }
+    debug_assert_eq!(rows.len() % k.max(1), 0);
+    (values, scales)
 }
 
 /// Specialized `Q2_K`: each half's 32 quant bytes loaded once for its four

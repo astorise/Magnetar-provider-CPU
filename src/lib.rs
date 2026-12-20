@@ -4156,6 +4156,8 @@ impl Provider for ReferenceCpuProvider {
     }
 }
 
+#[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
+pub mod cpu_kernel_abi;
 pub mod native;
 
 #[cfg(test)]

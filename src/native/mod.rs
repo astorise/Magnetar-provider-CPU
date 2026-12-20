@@ -63,23 +63,34 @@ pub enum SimdLevel {
     Avx2,
 }
 
-/// The detected level, capped by [`SIMD_ENV`] (`scalar`).
+/// Keep the scalar path on hosts missing any instruction used by a packed
+/// kernel. A cap can only reduce the detected set.
+fn select_simd(cap: Option<&str>, avx2: bool, fma: bool, f16c: bool) -> SimdLevel {
+    if cap != Some("scalar") && avx2 && fma && f16c {
+        SimdLevel::Avx2
+    } else {
+        SimdLevel::Scalar
+    }
+}
+
+/// The detected level, capped by [`SIMD_ENV`] at first use in this process.
 pub fn simd_level() -> SimdLevel {
     static LEVEL: OnceLock<SimdLevel> = OnceLock::new();
     *LEVEL.get_or_init(|| {
-        if std::env::var(SIMD_ENV).as_deref() == Ok("scalar") {
-            return SimdLevel::Scalar;
-        }
         #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2")
-                && std::is_x86_feature_detected!("fma")
-                && std::is_x86_feature_detected!("f16c")
-            {
-                return SimdLevel::Avx2;
-            }
-        }
-        SimdLevel::Scalar
+        let features = (
+            std::is_x86_feature_detected!("avx2"),
+            std::is_x86_feature_detected!("fma"),
+            std::is_x86_feature_detected!("f16c"),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let features = (false, false, false);
+        select_simd(
+            std::env::var(SIMD_ENV).ok().as_deref(),
+            features.0,
+            features.1,
+            features.2,
+        )
     })
 }
 
@@ -739,7 +750,7 @@ impl NativeState {
         let (m, k) = a.rows_cols().map_err(KernelError::from)?;
         let (m, k) = (m as usize, k as usize);
         let n = weight.stored_rows() as usize;
-        if k != weight.stored_cols() as usize || !k.is_multiple_of(quant::RUN) {
+        if k == 0 || k != weight.stored_cols() as usize || !k.is_multiple_of(quant::RUN) {
             return Err(KernelError::KernelExecutionFailed {
                 reason: format!(
                     "packed matmul: activations have {k} columns, the weight's stored rows {}",
@@ -747,7 +758,12 @@ impl NativeState {
                 ),
             });
         }
-        let quantized = self.int8_activations.then(|| quant::quantize_rows(&a.data));
+        // Long prefills amortize one panel expansion over many rows. Keep
+        // their activations in f32, including the tail of the final panel.
+        const ROW_TILE: usize = 64;
+        const PANEL_COLUMNS: usize = 64;
+        let quantized =
+            (self.int8_activations && m <= ROW_TILE).then(|| quant::quantize_rows(&a.data));
         let reader = quant::RunReader::new(weight);
         let activations = quant::Activations {
             rows: &a.data,
@@ -758,6 +774,11 @@ impl NativeState {
         let mut out = vec![0.0_f32; m * n];
         let pool = self.pool_for(m);
         let chunk = n.div_ceil(pool.threads() * 4).max(8);
+        let chunk = if quantized.is_none() {
+            chunk.min(PANEL_COLUMNS)
+        } else {
+            chunk
+        };
         let tasks = n.div_ceil(chunk);
         let shared = SharedOut(out.as_mut_ptr());
         let shared = &shared;
@@ -765,7 +786,24 @@ impl NativeState {
             let first = task * chunk;
             let count = chunk.min(n - first);
             let mut local = vec![0.0_f32; m * count];
-            quant::matmul_columns(&reader, &activations, first, count, &mut local);
+            if quantized.is_some() {
+                quant::matmul_columns(&reader, &activations, first, count, &mut local);
+            } else {
+                let mut panel = vec![0.0; count * k];
+                for (offset, row) in panel.chunks_exact_mut(k).enumerate() {
+                    quant::dequantize_row(&reader, first + offset, k, row);
+                }
+                dense::output_major(
+                    simd_level(),
+                    &a.data,
+                    m,
+                    k,
+                    dense::Values::F32(&panel),
+                    0,
+                    count,
+                    &mut local,
+                );
+            }
             for r in 0..m {
                 for c in 0..count {
                     // SAFETY: column `first + c` belongs to this task only.
@@ -1974,7 +2012,7 @@ impl NativeCpuExecutor {
         Self::from_environment(threads)
     }
 
-    /// [`Self::new`] with `threads` threads, whatever [`THREADS_ENV`] says:
+    /// [`Self::new`] with at most `threads` threads, whatever [`THREADS_ENV`] says:
     /// every other control still comes from the environment (measuring how
     /// a run scales with its threads).
     pub fn with_threads(threads: usize) -> Self {
@@ -2041,6 +2079,14 @@ impl NativeCpuExecutor {
         threads: usize,
         decode_threads: Option<usize>,
     ) -> Self {
+        // Both explicit and environment-driven requests are upper bounds.
+        // Each pool includes its caller. Avoid a redundant second pool when
+        // applying the process quota makes their widths identical.
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let threads = threads.clamp(1, available);
+        let decode_threads = decode_threads
+            .map(|requested| requested.min(threads))
+            .filter(|&width| width > 0 && width < threads);
         let state = Arc::new(NativeState {
             packed: Mutex::new(BTreeMap::new()),
             experts: Mutex::new(BTreeMap::new()),
@@ -2628,6 +2674,33 @@ pub fn native_cpu_device() -> DeviceDescriptor {
     metadata.architecture = base.architecture.clone();
     metadata.compute_units = base.compute_units;
     metadata.execution_capabilities = base.execution_capabilities.clone();
+    // Device metadata describes hardware, independently of the dispatch cap.
+    #[cfg(target_arch = "x86_64")]
+    for (name, available) in [
+        ("avx512f", std::is_x86_feature_detected!("avx512f")),
+        ("avx512vnni", std::is_x86_feature_detected!("avx512vnni")),
+        ("avxvnni", std::is_x86_feature_detected!("avxvnni")),
+    ] {
+        if available {
+            metadata
+                .execution_capabilities
+                .insert(CapabilityId::new(format!("magnetar:cpu-feature/{name}")));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    for (name, available) in [
+        ("neon", std::arch::is_aarch64_feature_detected!("neon")),
+        (
+            "dotprod",
+            std::arch::is_aarch64_feature_detected!("dotprod"),
+        ),
+    ] {
+        if available {
+            metadata
+                .execution_capabilities
+                .insert(CapabilityId::new(format!("magnetar:cpu-feature/{name}")));
+        }
+    }
     metadata.dtype_support = base.dtype_support.clone();
     metadata.layout_support = base.layout_support.clone();
     metadata.memory_class_support = base.memory_class_support.clone();

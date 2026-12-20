@@ -194,6 +194,64 @@ fn state(int8: bool, threads: usize) -> NativeState {
     }
 }
 
+#[test]
+fn activation_rounding_and_half_block_sums() {
+    let mut input = [0.0; 64];
+    input[..5].copy_from_slice(&[127.0, 0.5, 1.5, 2.5, -1.5]);
+    input[16] = -3.5;
+    let q = quant::quantize_rows(&input);
+    assert_eq!(&q.values[..5], &[127, 0, 2, 2, -2]);
+    assert_eq!(q.scales, [1.0, 0.0]);
+    assert_eq!(q.sums, [[129, -4], [0, 0]]);
+    assert!(q.values[32..].iter().all(|&x| x == 0));
+}
+
+#[test]
+fn native_controls_in_fresh_processes() {
+    // SIMD is cached at first use. Isolate environment changes from peers.
+    const CHILD: &str = "MAGNETAR_TEST_NATIVE_CONTROLS";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let executor = NativeCpuExecutor::new();
+        assert_eq!(executor.threads(), 1);
+        assert!(executor.state.decode_pool.is_none());
+        assert_eq!(executor.packed_weights, mode != "scalar");
+        assert_eq!(executor.state.int8_activations, mode != "scalar");
+        if mode == "scalar" {
+            assert_eq!(simd_level(), SimdLevel::Scalar);
+        } else if simd_level() != SimdLevel::Avx2 {
+            eprintln!("SKIP AVX2: requires x86_64 AVX2, FMA and F16C");
+            return;
+        }
+        let a = activations(3, 256, 21);
+        let rounded = int8_rounded(&a);
+        let state = state(true, 1);
+        for format in FORMATS {
+            let w = packed(format, 7, 256, true, 12);
+            let actual = state.packed_matmul(&a, &w).unwrap();
+            let expected = matmul(&rounded, &w.dequantize(), false, false).unwrap();
+            assert_close(&actual, &expected, &format!("{format:?} {mode}"));
+        }
+        return;
+    }
+    for (mode, enabled) in [("scalar", "0"), ("avx2", "1")] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::tests::native_controls_in_fresh_processes",
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .env(SIMD_ENV, mode)
+            .env(PACKED_WEIGHTS_ENV, enabled)
+            .env(INT8_ACTIVATIONS_ENV, enabled)
+            .env(THREADS_ENV, "1")
+            .env(DECODE_THREADS_ENV, "8")
+            .status()
+            .unwrap();
+        assert!(status.success(), "native controls failed for {mode}");
+    }
+}
+
 /// Every format's runs decode to the Runtime's dequantization.
 #[test]
 fn runs_decode_like_the_runtime() {
@@ -225,9 +283,13 @@ fn packed_matmuls_match_the_reference_cpu() {
         let dense = weight.dequantize();
         for (int8, threads) in [(true, 1), (true, 4), (false, 3)] {
             let state = state(int8, threads);
-            for m in [1_u64, 3, 9] {
+            for m in [1_u64, 3, 9, 65] {
                 let a = activations(m, k, m as u32);
-                let seen = if int8 { int8_rounded(&a) } else { a.clone() };
+                let seen = if int8 && m <= 64 {
+                    int8_rounded(&a)
+                } else {
+                    a.clone()
+                };
                 let expected = matmul(&seen, &dense, false, false).unwrap();
                 let actual = state.packed_matmul(&a, &weight).unwrap();
                 assert_close(&actual, &expected, &format!("{format:?} int8 {int8} m {m}"));
@@ -1991,14 +2053,15 @@ fn greedy_columns_match_a_one_by_one_scan() {
 #[test]
 fn one_row_kernels_run_on_the_decode_pool() {
     let executor = NativeCpuExecutor::with_pools(true, false, 4, Some(2));
-    assert_eq!(executor.state.pool_for(1).threads(), 2);
-    assert_eq!(executor.state.pool_for(3).threads(), 4);
+    let limit = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(executor.state.pool_for(1).threads(), 2.min(limit));
+    assert_eq!(executor.state.pool_for(3).threads(), 4.min(limit));
     assert_eq!(
         NativeCpuExecutor::with_settings(true, false, 4)
             .state
             .pool_for(1)
             .threads(),
-        4
+        4.min(limit)
     );
     let (k, n) = (256_u64, 640_u64);
     let ids = ["a", "gate", "up", "out"].map(TensorResourceId::new);
@@ -4048,4 +4111,37 @@ fn s1_expert_matrix_costs() {
             100.0 * 3.0 * experts / 311.0
         );
     }
+}
+
+#[test]
+fn unavailable_features_and_scalar_caps_cannot_select_vector_kernels() {
+    for flags in 0..8 {
+        for cap in [None, Some("scalar"), Some("avx2"), Some("avx512")] {
+            let selected = select_simd(cap, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            assert_eq!(
+                selected == SimdLevel::Avx2,
+                flags == 7 && cap != Some("scalar")
+            );
+        }
+    }
+}
+
+#[test]
+fn executor_caps_both_pools_before_spawning_workers() {
+    let limit = std::thread::available_parallelism().map_or(1, usize::from);
+    let executor = NativeCpuExecutor::with_pools(true, true, usize::MAX, Some(usize::MAX));
+    assert_eq!(executor.threads(), limit);
+    assert!(executor.state.decode_pool.is_none());
+    let single = NativeCpuExecutor::with_pools(true, true, 1, Some(usize::MAX));
+    assert_eq!(single.state.pool_for(1).threads(), 1);
+    assert!(single.state.decode_pool.is_none());
+}
+
+#[test]
+fn long_prefill_uses_f32_across_panel_boundaries() {
+    let weight = packed(PackedWeightFormat::Q4K, 269, 256, true, 81);
+    let activations = activations(65, 256, 91);
+    let expected = matmul(&activations, &weight.dequantize(), false, false).unwrap();
+    let actual = state(true, 1).packed_matmul(&activations, &weight).unwrap();
+    assert_close(&actual, &expected, "65 rows, 64-column panels and tail");
 }

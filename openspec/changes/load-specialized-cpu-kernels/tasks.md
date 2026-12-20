@@ -1,8 +1,8 @@
-Status: **Proposed (RFC lot 3).** No task is implemented yet. Requires lots 0 and 1, and lot 2 for hot swap.
+Status: **In progress (RFC lot 3).** ABI only. Loading requires lots 0 and 1, and hot swap requires lot 2.
 
 ## 1. ABI and format
 
-- [ ] 1.1 `providers/cpu/include/magnetar_cpu_kernel.h` (design D1), with a Rust mirror and layout assertions.
+- [x] 1.1 `providers/cpu/include/magnetar_cpu_kernel.h` (design D1), with a Rust mirror and layout assertions.
 - [ ] 1.2 `magnetar-kernel`: the `magnetar:cpu-elf@1` format identity, the CPU feature bit set, and a target compatibility check against host features.
 
 ## 2. Loader (Linux)
@@ -33,6 +33,6 @@ Status: **Proposed (RFC lot 3).** No task is implemented yet. Requires lots 0 an
 
 ## 5. Documentation
 
-- [ ] 5.1 The CPU Provider README: external kernels, the ABI, the loader checks, the permission, and the explicit limit that in-process native code is not sandboxed.
+- [x] 5.1 The CPU Provider README: external kernels, the ABI, the loader checks, the permission, and the explicit limit that in-process native code is not sandboxed.
 - [ ] 5.2 `docs/architecture/kernel-artifact-sources.md`: the CPU path.
 - [ ] 5.3 RFC question 6: the measured decision input.

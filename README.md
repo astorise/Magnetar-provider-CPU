@@ -26,6 +26,47 @@ intentionally near-duplicate implementations, not one moved file -- see
 "Relationship to magnetar-runtime" below for why a literal move was not
 possible yet.
 
+## Native CPU profile
+
+The same crate also exposes the optimized native CPU Provider. The host
+selects the Provider when registering and resolving a Device. The reference
+implementation remains the correctness baseline. Native execution delegates
+operators it does not specialize to that implementation. The portable WIT
+contract is unchanged.
+
+| Environment variable | Effect |
+|---|---|
+| `MAGNETAR_CPU_PACKED_WEIGHTS=0` | Disable packed storage. |
+| `MAGNETAR_CPU_INT8_ACTIVATIONS=0` | Keep activations in f32 for packed products. |
+| `MAGNETAR_CPU_SIMD=scalar` | Cap packed dispatch at scalar before first use. |
+| `MAGNETAR_CPU_THREADS` | Bound the pool by this count and available parallelism. |
+
+Packed AVX2 dispatch requires AVX2, FMA and F16C together. Missing features
+select scalar. Device feature metadata describes the host. It does not imply
+a qualified VNNI, NEON, NUMA or thread-affinity profile.
+
+For a packed product with inner width K, short batches through 64 rows can
+share quantized activations across columns. Longer batches and f32 mode
+decode panels of at most 64 columns, up to 256 × K bytes of f32 weights per
+active panel, plus inputs, outputs and kernel scratch. Reading W bytes of
+weights at sustained bandwidth B bytes/s takes at least W/B seconds on a
+streaming pass. This bound excludes conversion and scheduling overhead.
+
+## External kernel ABI
+
+The version 1 C header in [include/magnetar_cpu_kernel.h](include/magnetar_cpu_kernel.h)
+and its Rust mirror specify a 64-bit table, borrowed tensor views, task ranges
+and per-task workspace. Output storage is writable. Kernel code must return
+zero on success and may neither retain storage nor start worker threads.
+No external kernel loader is enabled.
+
+The proposed Linux loader requires verified bytes, an authorized publisher,
+separate execution permission and qualification for the selected target.
+Before loading, it must check the ELF machine and shared-object type, reject
+initializers and text relocations, restrict dependencies, and verify the
+exported table symbol. The table version, callbacks and required CPU features
+must match the manifest and the host. In-process native code has no sandbox.
+
 ## Governing contract
 
 [`cpu-provider`](https://github.com/astorise/Magnetar/blob/main/openspec/specs/cpu-provider/spec.md)

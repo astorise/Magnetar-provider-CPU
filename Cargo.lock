@@ -218,7 +218,6 @@ dependencies = [
 name = "magnetar-model"
 version = "1.0.0"
 dependencies = [
- "ed25519-dalek",
  "magnetar-core",
  "magnetar-graph",
  "serde",

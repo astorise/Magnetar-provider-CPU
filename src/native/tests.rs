@@ -2,6 +2,7 @@
 
 use super::*;
 use magnetar_graph::memory::MemoryManagerConfig;
+use magnetar_provider_api::Q4_ZP_MAX_ZERO_POINT;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
 const FORMATS: [PackedWeightFormat; 17] = [
@@ -145,8 +146,8 @@ fn packed(
             // Both extreme zero points, then any.
             block[2] = match index {
                 0 => 0,
-                1 => 16,
-                _ => (rng.next() % 17) as u8,
+                1 => Q4_ZP_MAX_ZERO_POINT,
+                _ => (rng.next() % u32::from(Q4_ZP_MAX_ZERO_POINT + 1)) as u8,
             };
             block[3] = 0;
         }
@@ -330,18 +331,22 @@ fn odd_run_counts_match_the_reference_cpu() {
     }
 }
 
-/// `Q4Zp` at the largest products its codes allow: values of -16 or 15
+/// `Q4Zp` at the largest products its codes allow: values of -15 or 15
 /// against activations that all quantize to 127, through the paired kernel
 /// (and its single-run tail) and the generic one.
 #[test]
 fn q4_zp_extreme_values_do_not_saturate() {
     let (k, n) = (96_usize, 3_usize);
-    // (zero point, code byte) of the three stored rows: -16, 15, and both
+    // (zero point, code byte) of the three stored rows: -15, 15, and both
     // in turn from one block to the next.
     let rows: [[(u8, u8); 3]; 3] = [
-        [(16, 0x00); 3],
+        [(Q4_ZP_MAX_ZERO_POINT, 0x00); 3],
         [(0, 0xFF); 3],
-        [(16, 0x00), (0, 0xFF), (16, 0x00)],
+        [
+            (Q4_ZP_MAX_ZERO_POINT, 0x00),
+            (0, 0xFF),
+            (Q4_ZP_MAX_ZERO_POINT, 0x00),
+        ],
     ];
     let bytes: Vec<u8> = rows
         .iter()
@@ -357,7 +362,7 @@ fn q4_zp_extreme_values_do_not_saturate() {
         PackedWeight::new(PackedWeightFormat::Q4Zp, n as u64, k as u64, true, bytes).unwrap();
     let a = HostTensor::new([2, k as u64], [vec![1.0; k], vec![-1.0; k]].concat()).unwrap();
     let expected = matmul(&int8_rounded(&a), &weight.dequantize(), false, false).unwrap();
-    assert_eq!(expected.data[..3], [-1536.0, 1440.0, -544.0]);
+    assert_eq!(expected.data[..3], [-1440.0, 1440.0, -480.0]);
     let actual = state(true, 1).packed_matmul(&a, &weight).unwrap();
     assert_close(&actual, &expected, "extremes");
     #[cfg(target_arch = "x86_64")]

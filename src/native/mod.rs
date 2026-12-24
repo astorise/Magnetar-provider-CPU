@@ -905,12 +905,26 @@ impl NativeState {
     ) -> Result<HostTensor, KernelError> {
         let ids = executor.input_tensor(invocation, 1)?;
         let storage = executor.storage.lock().unwrap();
-        let table = storage
+        let stored = storage
             .get(id)
-            .and_then(StoredTensor::host)
             .ok_or_else(|| KernelError::KernelExecutionFailed {
                 reason: format!("no materialized data for input resource {id}"),
             })?;
+        // A compact store is read back whole, as the Reference CPU reads any
+        // input (`read_tensor`); an f32 table is gathered where it is held.
+        let expanded;
+        let table = match stored.host() {
+            Some(table) => table,
+            None => {
+                expanded =
+                    stored
+                        .read_back()
+                        .ok_or_else(|| KernelError::KernelExecutionFailed {
+                            reason: format!("no materialized data for input resource {id}"),
+                        })?;
+                &expanded
+            }
+        };
         let (vocab, dim) = table.rows_cols().map_err(KernelError::from)?;
         let dim = dim as usize;
         let mut out = Vec::with_capacity(ids.data.len() * dim);

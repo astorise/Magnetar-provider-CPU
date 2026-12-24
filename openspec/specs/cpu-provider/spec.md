@@ -692,6 +692,12 @@ The Reference CPU Provider and the optimized CPU Provider SHALL hold a `tq4` or 
 - **THEN** its reported stored size is the size reported with no exact rows plus `min(E, C) * W * 4`, the exact rows held as f32
 - **AND** it equals the bytes of the buffers the executor holds for it
 
+#### Scenario: size parity covers TurboQuant stores only
+
+- **WHEN** a `bf16`, `q8_0`, `q4_0` or `q2_0` KV store is created with capacity `C` and width `W`
+- **THEN** its reported stored size is `(C + 1) * W * 4` bytes, the f32 values and one offset per column, not the bytes of its codec blocks
+- **AND** the size parity with the Reference CPU holds for TurboQuant stores only
+
 #### Scenario: reads and attention over a compact store
 
 - **WHEN** rows are written into a compact TurboQuant store and read, or attended over by the optimized CPU Provider's `attention` Kernel or the Reference CPU one

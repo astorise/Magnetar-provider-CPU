@@ -227,6 +227,47 @@ fn a_compact_kv_store_reads_back_like_the_f32_mirror() {
     }
 }
 
+/// A write at row 0 starts a new history: the rows past the written range are
+/// forgotten and read back as zeros, as the Reference CPU forgets them
+/// (`turboquant_store.rs`, `write_rows`), on both executors, with and without
+/// exact rows.
+#[test]
+fn a_second_write_at_row_zero_forgets_the_rows_past_it() {
+    let (reference, native) = both_executors();
+    let width = WIDTH as usize;
+    for held_by in [&reference, native.reference()] {
+        for precision in TURBOQUANT {
+            for exact_rows in [0, 3] {
+                let id = TensorResourceId::new("store");
+                assert!(held_by.write_zeroed_kv_store_with_exact_head(
+                    &id,
+                    &[CAPACITY, WIDTH],
+                    precision,
+                    HEAD,
+                    exact_rows
+                ));
+                kv_write(held_by, &id, &rows(4, 31), 0);
+                let first_history = held_by.read_tensor(&id).unwrap();
+                assert!(
+                    first_history.data[width..4 * width]
+                        .iter()
+                        .any(|value| *value != 0.0),
+                    "{precision:?}: rows 1..3 of the first history hold values"
+                );
+                kv_write(held_by, &id, &rows(1, 32), 0);
+                let read = held_by.read_tensor(&id).unwrap();
+                assert!(
+                    read.data[width..4 * width]
+                        .iter()
+                        .all(|value| *value == 0.0),
+                    "{precision:?}, {exact_rows} exact rows: rows 1..3 of the new history \
+                     are zeros, not the first history's"
+                );
+            }
+        }
+    }
+}
+
 /// Attention over compact stores gives what attention over the f32 mirrors
 /// gives, on both executors (the optimized one reads only the `key_count` live
 /// rows), a prefill and a decode step.
@@ -439,4 +480,97 @@ fn a_kv_write_to_another_resource_leaves_the_compact_input_alone() {
             held_by.actual_allocation_bytes(&store)
         );
     }
+}
+
+/// A compact TurboQuant store read as an embedding table gives the rows the
+/// Reference CPU gives, which reads the store back whole (`read_tensor`).
+#[test]
+fn a_compact_store_is_gathered_as_an_embedding_table_like_the_reference() {
+    let native = NativeCpuExecutor::with_settings(true, true, 1);
+    let executor = native.reference();
+    for precision in TURBOQUANT {
+        let (table, ids_id) = (TensorResourceId::new("table"), TensorResourceId::new("ids"));
+        assert!(executor.write_zeroed_kv_store(&table, &[CAPACITY, WIDTH], precision, HEAD));
+        kv_write(executor, &table, &rows(5, 41), 0);
+        let ids = HostTensor::new([3], vec![4.0, 0.0, 2.0]).unwrap();
+        executor.write_tensor(ids_id.clone(), ids.clone());
+        let expected = embedding_lookup(&executor.read_tensor(&table).unwrap(), &ids).unwrap();
+        let invocation = invocation("embedding")
+            .with_input(resource(&table, &[CAPACITY, WIDTH]))
+            .with_input(resource(&ids_id, &[3]));
+        let actual = NativeState::f32_embedding(executor, &invocation, &table).unwrap();
+        assert_eq!(actual, expected, "{precision:?}");
+    }
+}
+
+/// A `bf16`, `q8_0`, `q4_0` or `q2_0` store is outside the compact size
+/// parity: it is held as f32 values and one offset per column, and reported
+/// at those bytes on both executors.
+#[test]
+fn a_block_codec_store_is_reported_at_its_f32_values_and_offsets() {
+    let (reference, native) = both_executors();
+    let executors: [(&dyn ProviderExecutionApi, &ReferenceCpuExecutor); 2] =
+        [(&reference, &reference), (&native, native.reference())];
+    let expected = (CAPACITY + 1) * WIDTH * F32;
+    for (api, held_by) in executors {
+        for precision in [
+            KvStorePrecision::Bf16,
+            KvStorePrecision::Q8_0,
+            KvStorePrecision::Q4_0,
+            KvStorePrecision::Q2_0,
+        ] {
+            let id = TensorResourceId::new("store");
+            assert!(
+                api.write_zeroed_kv_store(&id, &[CAPACITY, WIDTH], precision, HEAD)
+                    .unwrap()
+            );
+            assert_eq!(
+                api.kv_store_stored_bytes(precision, CAPACITY, WIDTH, HEAD, 0),
+                Some(expected),
+                "{precision:?}"
+            );
+            assert_eq!(
+                held_by.actual_allocation_bytes(&id),
+                Some(expected),
+                "{precision:?}"
+            );
+        }
+    }
+}
+
+/// A kernel output written over a block-codec store replaces its values as
+/// f32: the store is no longer rounded, so a `kv-write` into it keeps its rows
+/// exact.
+#[test]
+fn a_kernel_output_over_a_block_codec_store_drops_its_rounding() {
+    let executor = ReferenceCpuExecutor::new();
+    let (store, source) = (
+        TensorResourceId::new("store"),
+        TensorResourceId::new("source"),
+    );
+    assert!(executor.write_zeroed_kv_store(
+        &store,
+        &[CAPACITY, WIDTH],
+        KvStorePrecision::Bf16,
+        HEAD
+    ));
+    executor.write_tensor(source.clone(), rows(CAPACITY, 51));
+    let invocation = invocation("gelu-exact")
+        .with_input(resource(&source, &[CAPACITY, WIDTH]))
+        .with_output(resource(&store, &[CAPACITY, WIDTH]));
+    let result = executor.run_invocation(&invocation).unwrap();
+    assert_eq!(result.status, KernelResultStatus::Succeeded);
+    assert_eq!(
+        executor.kv_store_precision(&store),
+        None,
+        "the kernel output is f32, not a bf16 store"
+    );
+    let fresh = rows(1, 52);
+    kv_write(&executor, &store, &fresh, 0);
+    let read = executor.read_tensor(&store).unwrap();
+    assert_eq!(
+        read.data[..WIDTH as usize],
+        fresh.data[..],
+        "a row written to an f32 store is not rounded to bf16"
+    );
 }

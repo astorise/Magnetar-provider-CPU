@@ -500,11 +500,76 @@ fn a_kv_store_is_reported_at_the_bytes_it_holds() {
                 );
             }
         }
-        // Heads a precision cannot hold have no size.
+        // Heads a precision cannot hold have no size, and no store either:
+        // 48 is not a power of two, which `tq4` requires.
         assert_eq!(
             api.kv_store_stored_bytes(KvStorePrecision::Tq4, capacity, 96, 48, 0),
             None
         );
+        let id = TensorResourceId::new("unsupported-head");
+        assert!(
+            !api.write_zeroed_kv_store_with_exact_head(
+                &id,
+                &[capacity, 96],
+                KvStorePrecision::Tq4,
+                48,
+                0
+            )
+            .unwrap()
+        );
+    }
+}
+
+/// Exact rows are already among the f32 values a store holds, so the size it
+/// is reported at does not change with them, and it equals those buffers.
+#[test]
+fn exact_rows_do_not_change_the_reported_kv_store_size() {
+    let (capacity, width, head) = (8u64, 128u64, 64u64);
+    let reference = ReferenceCpuExecutor::new();
+    let native = NativeCpuExecutor::with_settings(true, true, 1);
+    let executors: [(&dyn ProviderExecutionApi, &ReferenceCpuExecutor); 2] =
+        [(&reference, &reference), (&native, &native.inner)];
+    for (api, held_by) in executors {
+        for precision in [
+            KvStorePrecision::F32,
+            KvStorePrecision::Tq4,
+            KvStorePrecision::Tq3,
+        ] {
+            let mut reported = Vec::new();
+            for exact_rows in [0, 3] {
+                let id = TensorResourceId::new("store");
+                assert!(
+                    api.write_zeroed_kv_store_with_exact_head(
+                        &id,
+                        &[capacity, width],
+                        precision,
+                        head,
+                        exact_rows,
+                    )
+                    .unwrap()
+                );
+                let values = held_by.storage.lock().unwrap()[&id].data.len();
+                let offsets = held_by
+                    .turboquant_stores
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map_or(0, |state| state.offsets.len());
+                let bytes = api
+                    .kv_store_stored_bytes(precision, capacity, width, head, exact_rows)
+                    .unwrap();
+                assert_eq!(
+                    bytes,
+                    ((values + offsets) * std::mem::size_of::<f32>()) as u64,
+                    "{precision:?}, {exact_rows} exact rows: the size is the buffers it holds"
+                );
+                reported.push(bytes);
+            }
+            assert_eq!(
+                reported[0], reported[1],
+                "{precision:?}: exact rows must not add to the reported size"
+            );
+        }
     }
 }
 

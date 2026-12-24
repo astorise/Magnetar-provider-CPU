@@ -40,6 +40,11 @@ contract is unchanged.
 | `MAGNETAR_CPU_INT8_ACTIVATIONS=0` | Keep activations in f32 for packed products. |
 | `MAGNETAR_CPU_SIMD=scalar` | Cap packed dispatch at scalar before first use. |
 | `MAGNETAR_CPU_THREADS` | Bound the pool by this count and available parallelism. |
+| `MAGNETAR_CPU_COMPACT_WEIGHTS=0` | Keep dense weights in f32 instead of compact bfloat16 or F16 bits. |
+
+A dense matrix of at least 65,536 values is held as 2-byte bits when every
+value is exactly a bfloat16 value, or every value exactly a finite F16 value
+(the embedding table and output head of AWQ and GPTQ checkpoints).
 
 Packed AVX2 dispatch requires AVX2, FMA and F16C together. Missing features
 select scalar. Device feature metadata describes the host. It does not imply

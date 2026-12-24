@@ -738,3 +738,17 @@ The Reference CPU Provider and the optimized CPU Provider SHALL admit a copy of 
 
 - **WHEN** a TurboQuant store's resource is released, or an f32 tensor is written over it
 - **THEN** nothing of its precision remains under that resource
+
+### Requirement: Optimized CPU Provider Stores Exact 16-bit Dense Weights Compactly
+
+The optimized CPU Provider SHALL hold a dense matrix weight of at least 65,536 values as 16 bits a value when every value is exactly a bfloat16 value, or else when every value is finite and exactly an IEEE F16 value, and as f32 otherwise. Its Kernels and read-backs SHALL give each value of a compact weight unchanged. `MAGNETAR_CPU_COMPACT_WEIGHTS=0` SHALL keep every dense weight f32.
+
+#### Scenario: F16 output head
+
+- **WHEN** a Model Instance weight of exact F16 values, not all of them bfloat16 values, is written
+- **THEN** it is stored as F16 bits and reads back with the same f32 bits, subnormals and negative zero included
+
+#### Scenario: inexact weight
+
+- **WHEN** one value of a weight is neither type's, or is not finite among values only F16 holds
+- **THEN** the weight is stored as f32

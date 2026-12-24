@@ -58,7 +58,7 @@ const magnetar_cpu_kernel_table *magnetar_cpu_kernel_table_v1(void);
 
 - The table is static data. The table function only returns its address.
 - `task_count` and `run` are pure functions of their arguments. A non-zero return from `run` is a structured kernel failure.
-- Compact bfloat16 weights reach the kernel as a `bf16` view of the stored bits. The stored orientation (`speed-up-dense-cpu-matmuls`) is expressed by strides, so a kernel never assumes a layout the view does not state.
+- Compact weights reach the kernel as a `bf16` or `f16` view of the stored bits, as the weight is held. The stored orientation (`speed-up-dense-cpu-matmuls`) is expressed by strides, so a kernel never assumes a layout the view does not state.
 
 ### D2. Loading without running code first
 

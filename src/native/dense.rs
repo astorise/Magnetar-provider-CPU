@@ -1,8 +1,9 @@
 //! Dense matmuls of the optimized CPU Provider (`speed-up-dense-cpu-matmuls`):
 //! `a x W` for an f32 activation matrix `a` (`m x k`) and a dense weight
-//! `W` held as f32 values or as compact bfloat16 bits (a weight whose every
-//! value is exactly a bfloat16 value, as every weight of a bfloat16
-//! checkpoint is: half the bytes, every value unchanged).
+//! `W` held as f32 values or as compact 2-byte bits: bfloat16 (every weight
+//! of a bfloat16 checkpoint) or IEEE F16 (the embedding table and output
+//! head of AWQ and GPTQ checkpoints), for a weight whose every value is
+//! exactly one of that type: half the bytes, every value unchanged.
 //!
 //! Each kernel computes a range of output columns, so the pool shares a
 //! matmul out by column. Products are accumulated in f32 with fused
@@ -10,6 +11,7 @@
 //! (the summation order differs), not bit for bit.
 
 use super::SimdLevel;
+use magnetar_provider_api::f16_to_f32;
 
 /// A dense weight's values, in their stored order.
 #[derive(Clone, Copy)]
@@ -17,14 +19,17 @@ pub(crate) enum Values<'a> {
     F32(&'a [f32]),
     /// The upper 16 bits of each f32 value.
     Bf16(&'a [u16]),
+    /// IEEE F16 bits.
+    F16(&'a [u16]),
 }
 
 impl Values<'_> {
     #[inline]
-    fn get(&self, index: usize) -> f32 {
+    pub(crate) fn get(&self, index: usize) -> f32 {
         match self {
             Values::F32(values) => values[index],
             Values::Bf16(bits) => f32::from_bits(u32::from(bits[index]) << 16),
+            Values::F16(bits) => f16_to_f32(bits[index]),
         }
     }
 }
@@ -79,6 +84,28 @@ fn prefetch<T>(values: &[T], index: usize) {
 pub(crate) fn exact_bf16_bits(value: f32) -> Option<u16> {
     let bits = value.to_bits();
     (bits & 0xffff == 0).then_some((bits >> 16) as u16)
+}
+
+/// The IEEE F16 bits of `value`, when `value` is finite and converting them
+/// back gives it, bit for bit.
+pub(crate) fn exact_f16_bits(value: f32) -> Option<u16> {
+    let bits = value.to_bits();
+    let sign = (bits >> 16) as u16 & 0x8000;
+    let exponent = (bits >> 23) & 0xff;
+    let mantissa = bits & 0x007f_ffff;
+    match exponent {
+        0 => (mantissa == 0).then_some(sign),
+        // Normal F16, 2^-14 to 2^15: ten mantissa bits.
+        113..=142 => (mantissa & 0x1fff == 0)
+            .then(|| sign | ((exponent - 112) << 10) as u16 | (mantissa >> 13) as u16),
+        // Subnormal F16: a whole multiple of 2^-24.
+        103..=112 => {
+            let significand = mantissa | 0x0080_0000;
+            let shift = 126 - exponent;
+            (significand & ((1 << shift) - 1) == 0).then(|| sign | (significand >> shift) as u16)
+        }
+        _ => None,
+    }
 }
 
 /// `out[r * count + c] = sum_i a[r * k + i] * W[first + c][i]` for a weight
@@ -205,13 +232,20 @@ pub(in crate::native) mod avx2 {
         }
     }
 
+    /// Eight F16 weight values from `index`, as f32.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn load_f16(bits: &[u16], index: usize) -> __m256 {
+        unsafe { _mm256_cvtph_ps(_mm_loadu_si128(bits.as_ptr().add(index) as *const __m128i)) }
+    }
+
     /// The kernels for one weight encoding, each a loop with one load
     /// function (no per-load dispatch).
     macro_rules! kernels {
         ($output_major:ident, $input_major:ident, $element:ty, $load:ident, $get:expr) => {
             /// Rows of `a` taken four at a time (one with four independent
             /// accumulators): each weight vector loaded once serves them.
-            #[target_feature(enable = "avx2,fma")]
+            #[target_feature(enable = "avx2,fma,f16c")]
             #[allow(clippy::too_many_arguments)]
             unsafe fn $output_major(
                 a: &[f32],
@@ -302,7 +336,7 @@ pub(in crate::native) mod avx2 {
                 // dimension; each weight vector loaded once serves every row
                 // of the tile.
                 #[inline]
-                #[target_feature(enable = "avx2,fma")]
+                #[target_feature(enable = "avx2,fma,f16c")]
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn tile<const R: usize, const O: usize>(
                     a: &[f32],
@@ -343,7 +377,7 @@ pub(in crate::native) mod avx2 {
                     }
                 }
                 #[inline]
-                #[target_feature(enable = "avx2,fma")]
+                #[target_feature(enable = "avx2,fma,f16c")]
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn tiles<const O: usize>(
                     rows: usize,
@@ -389,7 +423,7 @@ pub(in crate::native) mod avx2 {
                 }
             }
 
-            #[target_feature(enable = "avx2,fma")]
+            #[target_feature(enable = "avx2,fma,f16c")]
             #[allow(clippy::too_many_arguments)]
             unsafe fn $input_major(
                 a: &[f32],
@@ -410,7 +444,7 @@ pub(in crate::native) mod avx2 {
                     // registers across the whole row range; each weight vector
                     // loaded once serves every row of the tile.
                     #[inline]
-                    #[target_feature(enable = "avx2,fma")]
+                    #[target_feature(enable = "avx2,fma,f16c")]
                     #[allow(clippy::too_many_arguments)]
                     unsafe fn tile<const R: usize, const V: usize>(
                         a: &[f32],
@@ -450,7 +484,7 @@ pub(in crate::native) mod avx2 {
                         }
                     }
                     #[inline]
-                    #[target_feature(enable = "avx2,fma")]
+                    #[target_feature(enable = "avx2,fma,f16c")]
                     #[allow(clippy::too_many_arguments)]
                     unsafe fn tiles<const V: usize>(
                         tile_rows: usize,
@@ -669,8 +703,15 @@ pub(in crate::native) mod avx2 {
         load_bf16,
         |bits: &[u16], index: usize| f32::from_bits(u32::from(bits[index]) << 16)
     );
+    kernels!(
+        output_major_f16,
+        input_major_f16,
+        u16,
+        load_f16,
+        |bits: &[u16], index: usize| super::f16_to_f32(bits[index])
+    );
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::native) unsafe fn output_major(
         a: &[f32],
@@ -685,11 +726,12 @@ pub(in crate::native) mod avx2 {
             match weight {
                 Values::F32(values) => output_major_f32(a, m, k, values, first, count, out),
                 Values::Bf16(bits) => output_major_bf16(a, m, k, bits, first, count, out),
+                Values::F16(bits) => output_major_f16(a, m, k, bits, first, count, out),
             }
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::native) unsafe fn input_major(
         a: &[f32],
@@ -706,6 +748,7 @@ pub(in crate::native) mod avx2 {
             match weight {
                 Values::F32(values) => input_major_f32(a, m, k, rows, values, n, first, count, out),
                 Values::Bf16(bits) => input_major_bf16(a, m, k, rows, bits, n, first, count, out),
+                Values::F16(bits) => input_major_f16(a, m, k, rows, bits, n, first, count, out),
             }
         }
     }
@@ -736,6 +779,17 @@ pub(in crate::native) mod avx512 {
         unsafe {
             let halves = _mm256_loadu_si256(bits.as_ptr().add(index) as *const __m256i);
             _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(halves)))
+        }
+    }
+
+    /// Sixteen F16 weight values from `index`, as f32.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn load_f16(bits: &[u16], index: usize) -> __m512 {
+        unsafe {
+            _mm512_cvtph_ps(_mm256_loadu_si256(
+                bits.as_ptr().add(index) as *const __m256i
+            ))
         }
     }
 
@@ -1201,6 +1255,13 @@ pub(in crate::native) mod avx512 {
         load_bf16,
         |bits: &[u16], index: usize| f32::from_bits(u32::from(bits[index]) << 16)
     );
+    kernels!(
+        output_major_f16,
+        input_major_f16,
+        u16,
+        load_f16,
+        |bits: &[u16], index: usize| super::f16_to_f32(bits[index])
+    );
 
     #[target_feature(enable = "avx512f")]
     #[allow(clippy::too_many_arguments)]
@@ -1217,6 +1278,7 @@ pub(in crate::native) mod avx512 {
             match weight {
                 Values::F32(values) => output_major_f32(a, m, k, values, first, count, out),
                 Values::Bf16(bits) => output_major_bf16(a, m, k, bits, first, count, out),
+                Values::F16(bits) => output_major_f16(a, m, k, bits, first, count, out),
             }
         }
     }
@@ -1238,6 +1300,7 @@ pub(in crate::native) mod avx512 {
             match weight {
                 Values::F32(values) => input_major_f32(a, m, k, rows, values, n, first, count, out),
                 Values::Bf16(bits) => input_major_bf16(a, m, k, rows, bits, n, first, count, out),
+                Values::F16(bits) => input_major_f16(a, m, k, rows, bits, n, first, count, out),
             }
         }
     }

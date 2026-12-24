@@ -13,7 +13,7 @@
 //!   of their own, of that many threads (`cores`: one per physical core);
 //! - [`SIMD_ENV`] `=scalar` disables the vector kernels;
 //! - [`COMPACT_WEIGHTS_ENV`] `=0` keeps every dense weight f32 instead of
-//!   storing an exact bfloat16 one as its bfloat16 bits ([`dense`]);
+//!   storing an exact bfloat16 or F16 one as its 2-byte bits ([`dense`]);
 //! - [`STEP_CAPTURE_ENV`] `=0` declines step capture ([`capture`]).
 
 mod capture;
@@ -49,8 +49,8 @@ pub const STEP_CAPTURE_ENV: &str = "MAGNETAR_CPU_STEP_CAPTURE";
 /// CUDA Provider name it: row matmuls skip that many trailing rows.
 pub const PADDING_ROWS_ATTRIBUTE: &str = "padding_rows";
 /// Dense weights at least this large are stored compact when every value
-/// is exactly a bfloat16 value; smaller ones (biases, norm weights) stay
-/// f32, as on the CUDA Provider.
+/// is exactly a bfloat16 value, or every value exactly a finite F16 value;
+/// smaller ones (biases, norm weights) stay f32.
 pub const COMPACT_WEIGHT_MIN_ELEMENTS: usize = 1 << 16;
 /// Set to `1` to time every Kernel by name and print the totals when the
 /// executor drops (a diagnostic).
@@ -120,8 +120,24 @@ pub(crate) trait PackedWeights: Send + Sync {
     fn shape(&self, id: &TensorResourceId) -> Option<Vec<u64>>;
 }
 
-/// A dense weight whose every value is exactly a bfloat16 value, held as
-/// those values' bfloat16 bits (`speed-up-dense-cpu-matmuls`): half the
+/// How a [`CompactWeight`]'s 16 bits encode its values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Encoding {
+    Bf16,
+    F16,
+}
+
+impl Encoding {
+    fn view(self, bits: &[u16]) -> dense::Values<'_> {
+        match self {
+            Self::Bf16 => dense::Values::Bf16(bits),
+            Self::F16 => dense::Values::F16(bits),
+        }
+    }
+}
+
+/// A dense weight whose every value is exactly a bfloat16 value, or exactly
+/// a finite F16 value, held as those values' bits (`speed-up-dense-cpu-matmuls`): half the
 /// bytes of f32, every value unchanged.
 ///
 /// A weight with more rows than columns is held transposed, so its stored
@@ -137,22 +153,28 @@ struct CompactWeight {
     cols: usize,
     /// Whether `bits` holds the transpose: `cols` rows of `rows` values.
     transposed: bool,
+    /// What `bits` holds; read them through [`Self::values`].
+    encoding: Encoding,
     bits: Vec<u16>,
 }
 
 impl CompactWeight {
     /// `tensor` compact, when it is a matrix of at least
-    /// [`COMPACT_WEIGHT_MIN_ELEMENTS`] exact bfloat16 values.
+    /// [`COMPACT_WEIGHT_MIN_ELEMENTS`] exact bfloat16 values, or else of
+    /// exact finite F16 values.
     fn of(tensor: &HostTensor) -> Option<Self> {
         let (rows, cols) = tensor.rows_cols().ok()?;
         if tensor.shape.len() != 2 || tensor.data.len() < COMPACT_WEIGHT_MIN_ELEMENTS {
             return None;
         }
-        let bits = tensor
-            .data
-            .iter()
-            .map(|&value| dense::exact_bf16_bits(value))
-            .collect::<Option<Vec<u16>>>()?;
+        // Each attempt stops at its first inexact value.
+        fn encode(values: &[f32], exact: impl Fn(f32) -> Option<u16>) -> Option<Vec<u16>> {
+            values.iter().map(|&value| exact(value)).collect()
+        }
+        let (encoding, bits) = match encode(&tensor.data, dense::exact_bf16_bits) {
+            Some(bits) => (Encoding::Bf16, bits),
+            None => (Encoding::F16, encode(&tensor.data, dense::exact_f16_bits)?),
+        };
         let (rows, cols) = (rows as usize, cols as usize);
         let transposed = rows > cols;
         let bits = if transposed {
@@ -164,8 +186,14 @@ impl CompactWeight {
             rows,
             cols,
             transposed,
+            encoding,
             bits,
         })
+    }
+
+    /// The values in their stored order: the only reading of `bits`.
+    fn values(&self) -> dense::Values<'_> {
+        self.encoding.view(&self.bits)
     }
 
     /// The stored shape: the logical one, or its transpose.
@@ -184,19 +212,17 @@ impl CompactWeight {
         } else {
             row * self.cols + col
         };
-        f32::from_bits(u32::from(self.bits[index]) << 16)
+        self.values().get(index)
     }
 
     fn expand(&self) -> HostTensor {
         let bits = if self.transposed {
-            transpose(&self.bits, self.cols, self.rows)
+            std::borrow::Cow::Owned(transpose(&self.bits, self.cols, self.rows))
         } else {
-            self.bits.clone()
+            std::borrow::Cow::Borrowed(&self.bits[..])
         };
-        let values: Vec<f32> = bits
-            .iter()
-            .map(|&bits| f32::from_bits(u32::from(bits) << 16))
-            .collect();
+        let logical = self.encoding.view(&bits);
+        let values: Vec<f32> = (0..bits.len()).map(|index| logical.get(index)).collect();
         HostTensor::new([self.rows as u64, self.cols as u64], values)
             .expect("a compact weight's shape holds its values")
     }
@@ -494,7 +520,7 @@ impl NativeState {
             // A weight held transposed is used the other way round.
             Some(weight) => self.dense_product(
                 &a,
-                dense::Values::Bf16(&weight.bits),
+                weight.values(),
                 weight.stored_shape(),
                 transpose_b != weight.transposed,
             )?,
@@ -731,11 +757,8 @@ impl NativeState {
                 out.extend((0..dim).map(|col| table.get(token, col)));
             } else {
                 let start = token * dim;
-                out.extend(
-                    table.bits[start..start + dim]
-                        .iter()
-                        .map(|&bits| f32::from_bits(u32::from(bits) << 16)),
-                );
+                let values = table.values();
+                out.extend((start..start + dim).map(|index| values.get(index)));
             }
         }
         HostTensor::new([ids.data.len() as u64, dim as u64], out).map_err(KernelError::from)
@@ -1571,7 +1594,7 @@ impl NativeState {
                 );
                 self.dense_plan(
                     &a,
-                    dense::Values::Bf16(&weight.bits),
+                    weight.values(),
                     weight.stored_shape(),
                     transpose_b != weight.transposed,
                 )
@@ -1624,7 +1647,7 @@ impl NativeState {
         ) -> Option<DenseProduct<'w>> {
             state.dense_plan(
                 a,
-                dense::Values::Bf16(&weight.bits),
+                weight.values(),
                 weight.stored_shape(),
                 transpose_b != weight.transposed,
             )
@@ -1696,7 +1719,7 @@ impl NativeState {
             // A weight held transposed is used the other way round.
             Some(weight) => self.dense_product(
                 a,
-                dense::Values::Bf16(&weight.bits),
+                weight.values(),
                 weight.stored_shape(),
                 !weight.transposed,
             ),
@@ -2018,7 +2041,7 @@ pub struct NativeCpuExecutor {
     inner: Arc<ReferenceCpuExecutor>,
     state: Arc<NativeState>,
     packed_weights: bool,
-    /// Whether exact bfloat16 dense weights are stored compact.
+    /// Whether exact bfloat16 or F16 dense weights are stored compact.
     compact_weights: bool,
     /// Whether steps are captured and replayed ([`capture`]).
     step_capture: bool,
@@ -2259,7 +2282,7 @@ impl NativeCpuExecutor {
         self.state.weight(id).is_some() || self.is_compact(id)
     }
 
-    /// Whether `id` is held as compact bfloat16 bits.
+    /// Whether `id` is held as compact bfloat16 or F16 bits.
     pub fn is_compact(&self, id: &TensorResourceId) -> bool {
         self.state.compact(id).is_some()
     }
@@ -2354,9 +2377,9 @@ impl ProviderExecutionApi for NativeCpuExecutor {
         ProviderExecutionApi::write_tensor(&*self.inner, id, tensor)
     }
 
-    /// A weight whose every value is exactly a bfloat16 value is stored
-    /// as those values' bits (`speed-up-dense-cpu-matmuls`); any other one
-    /// as f32.
+    /// A weight whose every value is exactly a bfloat16 value, or exactly a
+    /// finite F16 value, is stored as those values' bits
+    /// (`speed-up-dense-cpu-matmuls`); any other one as f32.
     fn write_weight_tensor(
         &self,
         id: TensorResourceId,

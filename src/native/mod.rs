@@ -2514,6 +2514,18 @@ impl ProviderExecutionApi for NativeCpuExecutor {
         ))
     }
 
+    fn kv_store_stored_bytes(
+        &self,
+        precision: KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        self.inner
+            .kv_store_stored_bytes(precision, capacity, width, head_dimension, exact_rows)
+    }
+
     fn allocate_workspace(
         &self,
         memory: &mut MemoryManager,

@@ -1758,6 +1758,9 @@ impl ReferenceCpuExecutor {
     /// [`Self::write_tensor`] under a borrowed id: a Kernel's output slot,
     /// rewritten every step, keeps its key instead of a copy of it.
     fn write_tensor_at(&self, id: &TensorResourceId, tensor: HostTensor) {
+        // As in `write_tensor`: a tensor written over a block-codec store is
+        // f32, and that store's rounding ends.
+        self.rounded_stores.lock().unwrap().remove(id);
         let mut storage = self.storage.lock().unwrap();
         match storage.get_mut(id) {
             Some(slot) => *slot = StoredTensor::Host(tensor),

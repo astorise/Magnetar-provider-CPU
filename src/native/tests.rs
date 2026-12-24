@@ -668,8 +668,13 @@ fn a_turboquant_history_is_admitted_at_its_compact_size() {
     let f32_bytes = capacity * width * 4;
     for precision in [KvStorePrecision::Tq4, KvStorePrecision::Tq3] {
         let compact = precision.stored_bytes(capacity, width, head).unwrap() + width * 4;
-        assert_eq!(size(precision), compact, "{precision:?}");
-        assert!(5 * compact < f32_bytes, "{precision:?}: {compact}");
+        let reported = size(precision);
+        assert!(
+            5 * reported < f32_bytes,
+            "{precision:?} reports {reported} bytes, which is not under a fifth of the \
+             {f32_bytes} bytes of its f32 values"
+        );
+        assert_eq!(reported, compact, "{precision:?}");
         assert!(admitted(precision, compact), "{precision:?}");
         assert!(!admitted(precision, compact - 1), "{precision:?}");
     }

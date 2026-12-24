@@ -684,3 +684,25 @@ The Reference CPU Provider and the optimized CPU Provider SHALL report the store
 
 - **WHEN** a non-f32 KV store is created with some exact rows
 - **THEN** its reported stored size equals the size reported with no exact rows
+
+---
+
+### Requirement: CPU Providers Account For A TurboQuant KV Store Over Its Life
+
+The Reference CPU Provider and the optimized CPU Provider SHALL admit a copy of a non-f32 KV store at the bytes the copy holds, its column offsets included, and the copy SHALL keep the store's precision. Releasing a store, or writing an f32 tensor over it, SHALL leave nothing of its precision under its resource.
+
+#### Scenario: history admitted
+
+- **WHEN** Runtime admits a `tq4` or `tq3` history at its reported size, under a budget that fits its codes, or its f32 rows alone
+- **THEN** the admission is refused
+
+#### Scenario: store copied
+
+- **WHEN** a TurboQuant store is copied to another resource
+- **THEN** the copy is admitted at its f32 rows and its offsets
+- **AND** keeps the store's precision
+
+#### Scenario: store released or replaced
+
+- **WHEN** a TurboQuant store's resource is released, or an f32 tensor is written over it
+- **THEN** nothing of its precision remains under that resource

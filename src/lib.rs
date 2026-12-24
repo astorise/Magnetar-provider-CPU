@@ -1707,6 +1707,8 @@ impl ReferenceCpuExecutor {
     }
 
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) {
+        // A tensor written whole is f32, whatever the id held before.
+        self.turboquant_stores.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, tensor);
     }
 
@@ -1776,18 +1778,12 @@ impl ReferenceCpuExecutor {
             return false;
         };
         self.write_tensor(id.clone(), zeros);
-        let mut stores = self.turboquant_stores.lock().unwrap();
-        match precision {
-            KvStorePrecision::F32 => {
-                stores.remove(id);
-            }
-            _ => {
-                stores.insert(
-                    id.clone(),
-                    TurboQuantStoreState::new(precision, head_dimension, *width)
-                        .with_exact_rows(exact_rows),
-                );
-            }
+        if precision != KvStorePrecision::F32 {
+            self.turboquant_stores.lock().unwrap().insert(
+                id.clone(),
+                TurboQuantStoreState::new(precision, head_dimension, *width)
+                    .with_exact_rows(exact_rows),
+            );
         }
         true
     }
@@ -1814,7 +1810,7 @@ impl ReferenceCpuExecutor {
         if let Some(allocation) = self.resource_allocations.lock().unwrap().remove(id) {
             let _ = memory.release(allocation);
         }
-        self.storage.lock().unwrap().remove(id).is_some()
+        self.release_tensor(id)
     }
 
     /// See [`ProviderExecutionApi::write_tensor_admitted`]: admits `tensor`
@@ -1843,7 +1839,7 @@ impl ReferenceCpuExecutor {
         if let Some(previous) = previous {
             let _ = memory.release(previous);
         }
-        self.storage.lock().unwrap().insert(id, tensor);
+        self.write_tensor(id, tensor);
         Ok(())
     }
 
@@ -1866,7 +1862,8 @@ impl ReferenceCpuExecutor {
     /// clone under the new id, admitted with the same admit-then-store
     /// shape [`Self::write_tensor_admitted`] uses, but returning the
     /// allocation id (`write_tensor_admitted`'s own signature predates
-    /// this need and stays unchanged for its existing callers).
+    /// this need and stays unchanged for its existing callers). A KV store
+    /// keeps its precision and offsets, which the admission counts.
     pub fn copy_tensor_admitted(
         &self,
         memory: &mut MemoryManager,
@@ -1880,7 +1877,9 @@ impl ReferenceCpuExecutor {
                 reason: format!("copy_tensor_admitted: source resource '{from}' not found"),
             })
         })?;
-        let byte_size = tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64;
+        let store = self.turboquant_stores.lock().unwrap().get(from).cloned();
+        let offsets = store.as_ref().map_or(0, |store| store.offsets.len());
+        let byte_size = ((tensor.data.len() + offsets) * std::mem::size_of::<f32>()) as u64;
         let allocation = memory
             .allocate(MemoryAllocationRequest::new(
                 class,
@@ -1897,15 +1896,10 @@ impl ReferenceCpuExecutor {
         if let Some(previous) = previous {
             let _ = memory.release(previous);
         }
-        // A copied KV store keeps its precision and offsets.
-        {
-            let mut stores = self.turboquant_stores.lock().unwrap();
-            match stores.get(from).cloned() {
-                Some(store) => stores.insert(to.clone(), store),
-                None => stores.remove(&to),
-            };
+        self.write_tensor(to.clone(), tensor);
+        if let Some(store) = store {
+            self.turboquant_stores.lock().unwrap().insert(to, store);
         }
-        self.storage.lock().unwrap().insert(to, tensor);
         Ok(allocation.id)
     }
 
@@ -1924,8 +1918,6 @@ impl ReferenceCpuExecutor {
         value: TensorValue,
     ) -> Result<(), ProviderExecutionError> {
         if let TensorValue::Host(tensor) = value {
-            // A tensor written whole is f32, whatever the id held before.
-            self.turboquant_stores.lock().unwrap().remove(&id);
             self.write_tensor(id, tensor);
         }
         Ok(())

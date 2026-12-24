@@ -434,7 +434,7 @@ impl NativeState {
             .id;
         {
             let storage = executor.storage.lock().unwrap();
-            if let Some(addend) = storage.get(id)
+            if let Some(addend) = storage.get(id).and_then(StoredTensor::host)
                 && let Some(&cols) = product.shape.last()
             {
                 let cols = cols as usize;
@@ -500,7 +500,7 @@ impl NativeState {
             )?,
             None => {
                 let storage = executor.storage.lock().unwrap();
-                let b = storage.get(id)?;
+                let b = storage.get(id)?.host()?;
                 let (rows, cols) = b.rows_cols().ok()?;
                 if b.shape.len() != 2 {
                     return None;
@@ -907,6 +907,7 @@ impl NativeState {
         let storage = executor.storage.lock().unwrap();
         let table = storage
             .get(id)
+            .and_then(StoredTensor::host)
             .ok_or_else(|| KernelError::KernelExecutionFailed {
                 reason: format!("no materialized data for input resource {id}"),
             })?;
@@ -923,6 +924,45 @@ impl NativeState {
             out.extend_from_slice(&table.data[start..start + dim]);
         }
         HostTensor::new([ids.data.len() as u64, dim as u64], out).map_err(KernelError::from)
+    }
+
+    /// Rows `first..last` of a stored K or V (`width` values a row): borrowed
+    /// where they are stored, or expanded across the pool from a compact
+    /// store's codes into a buffer the caller frees.
+    fn live_rows_of<'a>(
+        &self,
+        stored: &'a StoredTensor,
+        first: usize,
+        last: usize,
+        width: usize,
+        pool: &pool::Pool,
+    ) -> Option<std::borrow::Cow<'a, [f32]>> {
+        let store = match stored {
+            StoredTensor::Host(tensor) => {
+                return Some(std::borrow::Cow::Borrowed(
+                    tensor.data.get(first * width..last * width)?,
+                ));
+            }
+            StoredTensor::Compact(store) => store,
+        };
+        let rows = last.checked_sub(first)?;
+        let mut data = vec![0.0_f32; rows * width];
+        let chunk = rows.div_ceil(pool.threads() * 4).max(1);
+        let shared = SharedOut(data.as_mut_ptr());
+        let shared = &shared;
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        pool.run(rows.div_ceil(chunk), &|task| {
+            let (from, to) = (task * chunk, ((task + 1) * chunk).min(rows));
+            // SAFETY: each task expands its own rows, disjoint from the others'.
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(shared.0.add(from * width), (to - from) * width)
+            };
+            if store.decode_rows_into((first + from) as u64, out).is_none() {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        (!failed.load(std::sync::atomic::Ordering::Relaxed))
+            .then_some(std::borrow::Cow::Owned(data))
     }
 
     /// The `attention` Kernel, multithreaded and reading K and V in place
@@ -981,8 +1021,10 @@ impl NativeState {
         let k = storage.get(&invocation.inputs.get(1)?.resource.id)?;
         let v = storage.get(&invocation.inputs.get(2)?.resource.id)?;
         let (seq_len, q_width) = q.rows_cols().ok()?;
-        let (k_rows, kv_width) = k.rows_cols().ok()?;
-        if v.shape != k.shape {
+        let &[k_rows, kv_width] = k.shape().as_slice() else {
+            return None;
+        };
+        if v.shape() != k.shape() {
             return None;
         }
         let kv_len = match ReferenceCpuExecutor::attribute_integer(attributes, "key_count") {
@@ -1008,7 +1050,15 @@ impl NativeState {
         let chunk = pairs.div_ceil(pool.threads() * 4).max(1);
         let shared = SharedOut(out.as_mut_ptr());
         let shared = &shared;
-        let (q, k, v) = (&q.data, &k.data, &v.data);
+        // A compact store is expanded for this use alone, and only the rows
+        // the queries read (a sliding window reads the last ones): the codes
+        // stay what the store holds, and the expansion is freed with the call.
+        let first = window.map_or(0, |window| offset.saturating_sub(window as usize - 1));
+        let (k, v) = (
+            self.live_rows_of(k, first, kv_len, kv_width, pool)?,
+            self.live_rows_of(v, first, kv_len, kv_width, pool)?,
+        );
+        let (q, k, v) = (&q.data, &k[..], &v[..]);
         pool.run(pairs.div_ceil(chunk), &|task| {
             let mut weights = Vec::with_capacity(kv_len);
             let mut row = vec![0.0_f32; dim];
@@ -1023,10 +1073,9 @@ impl NativeState {
                     .min(upper);
                 let query_row = &q[query * q_width + head * dim..][..dim];
                 weights.clear();
-                weights
-                    .extend((lower..upper).map(|key| {
-                        dot(query_row, &k[key * kv_width + kv_offset..][..dim]) * scale
-                    }));
+                weights.extend((lower..upper).map(|key| {
+                    dot(query_row, &k[(key - first) * kv_width + kv_offset..][..dim]) * scale
+                }));
                 let max = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let mut sum = 0.0_f32;
                 for weight in &mut weights {
@@ -1035,7 +1084,7 @@ impl NativeState {
                 }
                 row.iter_mut().for_each(|value| *value = 0.0);
                 for (key, &weight) in (lower..upper).zip(&weights) {
-                    let value = &v[key * kv_width + kv_offset..][..dim];
+                    let value = &v[(key - first) * kv_width + kv_offset..][..dim];
                     let weight = weight / sum;
                     for (out, &x) in row.iter_mut().zip(value) {
                         *out += weight * x;
@@ -1639,7 +1688,7 @@ impl NativeState {
             ),
             None => {
                 let storage = executor.storage.lock().unwrap();
-                let w = storage.get(id)?;
+                let w = storage.get(id)?.host()?;
                 let (rows, cols) = w.rows_cols().ok()?;
                 if w.shape.len() != 2 {
                     return None;
@@ -2655,7 +2704,7 @@ impl ProviderExecutionApi for NativeCpuExecutor {
         temperature: f32,
     ) -> Option<u64> {
         let storage = self.inner.storage.lock().unwrap();
-        let tensor = storage.get(logits)?;
+        let tensor = storage.get(logits)?.host()?;
         let columns = *tensor.shape.last()? as usize;
         let start = usize::try_from(row).ok()?.checked_mul(columns)?;
         let scores = tensor.data.get(start..start.checked_add(columns)?)?;
@@ -2825,6 +2874,9 @@ impl Provider for NativeCpuProvider {
         Some(self.executor.clone())
     }
 }
+
+#[cfg(test)]
+mod kv_store_tests;
 
 #[cfg(test)]
 mod tests;

@@ -550,16 +550,9 @@ fn a_kv_store_is_reported_at_the_bytes_it_holds() {
                     )
                     .unwrap();
                 assert!(created);
-                let values = held_by.storage.lock().unwrap()[&id].data.len();
-                let offsets = held_by
-                    .turboquant_stores
-                    .lock()
-                    .unwrap()
-                    .get(&id)
-                    .map_or(0, |state| state.offsets.len());
                 assert_eq!(
                     api.kv_store_stored_bytes(precision, capacity, width, head, exact_rows),
-                    Some(((values + offsets) * std::mem::size_of::<f32>()) as u64),
+                    held_by.actual_allocation_bytes(&id),
                     "{precision:?}, {exact_rows} exact rows"
                 );
             }
@@ -584,10 +577,11 @@ fn a_kv_store_is_reported_at_the_bytes_it_holds() {
     }
 }
 
-/// Exact rows are already among the f32 values a store holds, so the size it
-/// is reported at does not change with them, and it equals those buffers.
+/// A TurboQuant store holds its exact rows beside its codes, as f32, so its
+/// size grows by exactly those rows; an f32 store has no separate head. Either
+/// way the reported size equals the buffers held.
 #[test]
-fn exact_rows_do_not_change_the_reported_kv_store_size() {
+fn exact_rows_add_only_their_own_values_to_the_reported_kv_store_size() {
     let (capacity, width, head) = (8u64, 128u64, 64u64);
     let reference = ReferenceCpuExecutor::new();
     let native = NativeCpuExecutor::with_settings(true, true, 1);
@@ -612,49 +606,43 @@ fn exact_rows_do_not_change_the_reported_kv_store_size() {
                     )
                     .unwrap()
                 );
-                let values = held_by.storage.lock().unwrap()[&id].data.len();
-                let offsets = held_by
-                    .turboquant_stores
-                    .lock()
-                    .unwrap()
-                    .get(&id)
-                    .map_or(0, |state| state.offsets.len());
                 let bytes = api
                     .kv_store_stored_bytes(precision, capacity, width, head, exact_rows)
                     .unwrap();
                 assert_eq!(
-                    bytes,
-                    ((values + offsets) * std::mem::size_of::<f32>()) as u64,
+                    Some(bytes),
+                    held_by.actual_allocation_bytes(&id),
                     "{precision:?}, {exact_rows} exact rows: the size is the buffers it holds"
                 );
                 reported.push(bytes);
             }
-            assert_eq!(
-                reported[0], reported[1],
-                "{precision:?}: exact rows must not add to the reported size"
-            );
+            if precision == KvStorePrecision::F32 {
+                assert_eq!(
+                    reported[0], reported[1],
+                    "{precision:?}: an f32 store has no separate exact head"
+                );
+            } else {
+                // The exact rows are held beside the codes, as f32, and
+                // counted: 3 rows of the store's width.
+                assert_eq!(
+                    reported[1] - reported[0],
+                    3 * width * 4,
+                    "{precision:?}: exact rows add their own f32 values"
+                );
+            }
         }
     }
 }
 
-/// The bytes of the buffers an executor holds under `id`: its f32 values, and
-/// the offsets of a store that is not f32.
+/// The bytes of the buffers an executor holds under `id`.
 fn held_bytes(executor: &ReferenceCpuExecutor, id: &TensorResourceId) -> u64 {
-    let values = executor.storage.lock().unwrap()[id].data.len();
-    let offsets = executor
-        .turboquant_stores
-        .lock()
-        .unwrap()
-        .get(id)
-        .map_or(0, |state| state.offsets.len());
-    ((values + offsets) * std::mem::size_of::<f32>()) as u64
+    executor.actual_allocation_bytes(id).unwrap()
 }
 
-/// A TurboQuant history takes its f32 size and its offsets of the budget, not
-/// its compact size: a budget the codes alone would fit refuses it, as does one
-/// that fits the same rows in f32 and nothing more.
+/// A TurboQuant history takes its codes and its offsets of the budget, not its
+/// f32 size: a budget that fits them admits it, and one a byte short refuses it.
 #[test]
-fn a_turboquant_history_is_admitted_at_its_f32_size() {
+fn a_turboquant_history_is_admitted_at_its_compact_size() {
     let executor = NativeCpuExecutor::with_settings(true, true, 1);
     let api: &dyn ProviderExecutionApi = &executor;
     let (capacity, width, head) = (256, 128, 64);
@@ -679,13 +667,14 @@ fn a_turboquant_history_is_admitted_at_its_f32_size() {
     };
     let f32_bytes = capacity * width * 4;
     for precision in [KvStorePrecision::Tq4, KvStorePrecision::Tq3] {
-        let codes = precision.stored_bytes(capacity, width, head).unwrap();
-        assert!(7 * codes < f32_bytes, "{precision:?}: {codes}");
-        assert!(!admitted(precision, codes), "{precision:?}");
-        assert!(!admitted(precision, f32_bytes), "{precision:?}");
-        assert!(admitted(precision, f32_bytes + width * 4), "{precision:?}");
+        let compact = precision.stored_bytes(capacity, width, head).unwrap() + width * 4;
+        assert_eq!(size(precision), compact, "{precision:?}");
+        assert!(5 * compact < f32_bytes, "{precision:?}: {compact}");
+        assert!(admitted(precision, compact), "{precision:?}");
+        assert!(!admitted(precision, compact - 1), "{precision:?}");
     }
     assert!(admitted(KvStorePrecision::F32, f32_bytes));
+    assert!(!admitted(KvStorePrecision::F32, f32_bytes - 1));
 }
 
 /// A copy of a KV store is admitted at the bytes it holds, and keeps its

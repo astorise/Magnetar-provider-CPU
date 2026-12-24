@@ -4028,9 +4028,16 @@ impl ProviderExecutionApi for ReferenceCpuExecutor {
         ))
     }
 
-    /// The f32 values a store reads back as, whatever its precision -- an
-    /// exact head is among them -- and one offset a column when it is not
-    /// f32. The default would report the precision's compact size.
+    /// The f32 values a store reads back as, whatever its precision, and one
+    /// offset a column when it is not f32. The default would report the
+    /// precision's compact size.
+    ///
+    /// `_exact_rows` is deliberately not counted. The default adds the exact
+    /// rows as f32 on top of the codes, but this executor keeps every row,
+    /// exact ones included, in the f32 buffer that
+    /// `write_zeroed_kv_store_with_exact_head` allocates. Those values are
+    /// already in `capacity * width`, so counting them again would report
+    /// bytes the store does not hold.
     fn kv_store_stored_bytes(
         &self,
         precision: KvStorePrecision,

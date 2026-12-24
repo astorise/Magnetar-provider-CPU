@@ -662,3 +662,25 @@ The Reference CPU Provider and the optimized CPU Provider SHALL create TurboQuan
 #### Scenario: Rounded rows
 - **WHEN** a row is written into a `tq4` store
 - **THEN** reading the store returns that row's TurboQuant dequantization with the store's offsets
+
+---
+
+### Requirement: CPU Providers Report TurboQuant KV Stores At The Size They Hold
+
+The Reference CPU Provider and the optimized CPU Provider SHALL report the stored size of a non-f32 KV store as the f32 size it holds: `capacity * width` f32 values, plus one offset per column (`width` f32 values). The size SHALL NOT change with the number of exact rows, because exact rows are already among those f32 values.
+
+#### Scenario: tq4 store reported at the bytes it holds
+
+- **WHEN** a `tq4` KV store is created with capacity `C` and width `W`
+- **THEN** its reported stored size is `(C + 1) * W * 4` bytes
+- **AND** that size is larger than the compact size of the codes alone
+
+#### Scenario: f32 store reported at its values
+
+- **WHEN** an `f32` KV store is created with capacity `C` and width `W`
+- **THEN** its reported stored size is `C * W * 4` bytes, with no offset row
+
+#### Scenario: exact rows
+
+- **WHEN** a non-f32 KV store is created with some exact rows
+- **THEN** its reported stored size equals the size reported with no exact rows

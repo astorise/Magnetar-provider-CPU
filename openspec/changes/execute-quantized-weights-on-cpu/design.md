@@ -63,6 +63,10 @@ For `m` beyond the row tile (prefill), weights are dequantized one panel (for ex
 
 Additive: a new Provider, unselected unless policy resolves it. Rollback is not resolving it or `MAGNETAR_CPU_PACKED_WEIGHTS=0`.
 
+## Recorded decision: size of TurboQuant KV stores
+
+The CPU Provider reports the f32 size it holds today; it is meant to follow the Reference CPU of astorise/Magnetar and keep TurboQuant stores as codes, at which point the report becomes the compact size plus offsets; until then admission of a tq3/tq4 store is about 7 to 9 times larger than the codes alone.
+
 ## Open Questions
 
 - Provider identity and packaging: a second crate in `magnetar-provider-cpu` or a feature of the existing one.

@@ -458,35 +458,118 @@ fn packed_weights_survive_opaque_writes_and_yield_to_copies() {
     assert_eq!(executor.read_tensor(&id).unwrap(), replacement);
 }
 
-/// Creates a KV store of two 64-wide heads in each executor and precision, and
-/// hands it over with the executor that holds its buffers.
-fn with_kv_stores(
-    capacity: u64,
-    exact_rows: u64,
-    check: impl Fn(&dyn ProviderExecutionApi, &ReferenceCpuExecutor, KvStorePrecision),
-) {
-    for precision in [
-        KvStorePrecision::F32,
-        KvStorePrecision::Tq4,
-        KvStorePrecision::Tq3,
-    ] {
-        let reference = ReferenceCpuExecutor::new();
-        let native = NativeCpuExecutor::with_settings(true, true, 1);
-        let executors: [(&dyn ProviderExecutionApi, &ReferenceCpuExecutor); 2] =
-            [(&reference, &reference), (&native, &native.inner)];
-        for (api, held_by) in executors {
-            let id = TensorResourceId::new("store");
-            let created = api
-                .write_zeroed_kv_store_with_exact_head(
-                    &id,
-                    &[capacity, 128],
-                    precision,
-                    64,
-                    exact_rows,
-                )
-                .unwrap();
-            assert!(created, "{precision:?}");
-            check(api, held_by, precision);
+/// The Runtime admits a KV store at the size its Provider reports, so that
+/// size is the one the store holds (`quantize-kv-history` 1.2): both executors
+/// keep f32 values and a non-f32 store's offsets, counted here from their
+/// buffers.
+#[test]
+fn a_kv_store_is_reported_at_the_bytes_it_holds() {
+    let (capacity, width, head) = (8u64, 128u64, 64u64);
+    let reference = ReferenceCpuExecutor::new();
+    let native = NativeCpuExecutor::with_settings(true, true, 1);
+    let executors: [(&dyn ProviderExecutionApi, &ReferenceCpuExecutor); 2] =
+        [(&reference, &reference), (&native, &native.inner)];
+    for (api, held_by) in executors {
+        for precision in [
+            KvStorePrecision::F32,
+            KvStorePrecision::Tq4,
+            KvStorePrecision::Tq3,
+        ] {
+            for exact_rows in [0, 3] {
+                let id = TensorResourceId::new("store");
+                let created = api
+                    .write_zeroed_kv_store_with_exact_head(
+                        &id,
+                        &[capacity, width],
+                        precision,
+                        head,
+                        exact_rows,
+                    )
+                    .unwrap();
+                assert!(created);
+                let values = held_by.storage.lock().unwrap()[&id].data.len();
+                let offsets = held_by
+                    .turboquant_stores
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map_or(0, |state| state.offsets.len());
+                assert_eq!(
+                    api.kv_store_stored_bytes(precision, capacity, width, head, exact_rows),
+                    Some(((values + offsets) * std::mem::size_of::<f32>()) as u64),
+                    "{precision:?}, {exact_rows} exact rows"
+                );
+            }
+        }
+        // Heads a precision cannot hold have no size, and no store either:
+        // 48 is not a power of two, which `tq4` requires.
+        assert_eq!(
+            api.kv_store_stored_bytes(KvStorePrecision::Tq4, capacity, 96, 48, 0),
+            None
+        );
+        let id = TensorResourceId::new("unsupported-head");
+        assert!(
+            !api.write_zeroed_kv_store_with_exact_head(
+                &id,
+                &[capacity, 96],
+                KvStorePrecision::Tq4,
+                48,
+                0
+            )
+            .unwrap()
+        );
+    }
+}
+
+/// Exact rows are already among the f32 values a store holds, so the size it
+/// is reported at does not change with them, and it equals those buffers.
+#[test]
+fn exact_rows_do_not_change_the_reported_kv_store_size() {
+    let (capacity, width, head) = (8u64, 128u64, 64u64);
+    let reference = ReferenceCpuExecutor::new();
+    let native = NativeCpuExecutor::with_settings(true, true, 1);
+    let executors: [(&dyn ProviderExecutionApi, &ReferenceCpuExecutor); 2] =
+        [(&reference, &reference), (&native, &native.inner)];
+    for (api, held_by) in executors {
+        for precision in [
+            KvStorePrecision::F32,
+            KvStorePrecision::Tq4,
+            KvStorePrecision::Tq3,
+        ] {
+            let mut reported = Vec::new();
+            for exact_rows in [0, 3] {
+                let id = TensorResourceId::new("store");
+                assert!(
+                    api.write_zeroed_kv_store_with_exact_head(
+                        &id,
+                        &[capacity, width],
+                        precision,
+                        head,
+                        exact_rows,
+                    )
+                    .unwrap()
+                );
+                let values = held_by.storage.lock().unwrap()[&id].data.len();
+                let offsets = held_by
+                    .turboquant_stores
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map_or(0, |state| state.offsets.len());
+                let bytes = api
+                    .kv_store_stored_bytes(precision, capacity, width, head, exact_rows)
+                    .unwrap();
+                assert_eq!(
+                    bytes,
+                    ((values + offsets) * std::mem::size_of::<f32>()) as u64,
+                    "{precision:?}, {exact_rows} exact rows: the size is the buffers it holds"
+                );
+                reported.push(bytes);
+            }
+            assert_eq!(
+                reported[0], reported[1],
+                "{precision:?}: exact rows must not add to the reported size"
+            );
         }
     }
 }
@@ -502,45 +585,6 @@ fn held_bytes(executor: &ReferenceCpuExecutor, id: &TensorResourceId) -> u64 {
         .get(id)
         .map_or(0, |state| state.offsets.len());
     ((values + offsets) * std::mem::size_of::<f32>()) as u64
-}
-
-/// The Runtime admits a KV store at the size its Provider reports, so that
-/// size is the one the store holds (`quantize-kv-history` 1.2): f32 values,
-/// exact rows among them, and a non-f32 store's offsets.
-#[test]
-fn a_kv_store_is_reported_at_the_bytes_it_holds() {
-    for exact_rows in [0, 3] {
-        with_kv_stores(8, exact_rows, |api, held_by, precision| {
-            let held = held_bytes(held_by, &TensorResourceId::new("store"));
-            // 8 rows of 128 values, and 128 offsets.
-            let expected = match precision {
-                KvStorePrecision::F32 => 4096,
-                _ => 4608,
-            };
-            assert_eq!(held, expected, "{precision:?}, {exact_rows} exact rows");
-            assert_eq!(
-                api.kv_store_stored_bytes(precision, 8, 128, 64, exact_rows),
-                Some(held),
-                "{precision:?}, {exact_rows} exact rows"
-            );
-        });
-    }
-    // 48 is no TurboQuant head width, where 64 is; 96 values are no whole
-    // 64-wide heads, where 128 are.
-    let executor = ReferenceCpuExecutor::new();
-    let reported = |width, head| {
-        ProviderExecutionApi::kv_store_stored_bytes(
-            &executor,
-            KvStorePrecision::Tq4,
-            8,
-            width,
-            head,
-            0,
-        )
-    };
-    assert_eq!(reported(96, 48), None);
-    assert_eq!(reported(96, 64), None);
-    assert!(reported(128, 64).is_some());
 }
 
 /// A TurboQuant history takes its f32 size and its offsets of the budget, not
@@ -588,40 +632,54 @@ fn a_turboquant_history_is_admitted_at_its_f32_size() {
 fn a_copied_released_or_replaced_kv_store_is_accounted_for() {
     let owner = || MemoryAllocationOwner::Session("test-session".into());
     let [store, copy] = ["store", "copy"].map(TensorResourceId::new);
-    with_kv_stores(8, 0, |api, held_by, precision| {
-        let kept = (precision != KvStorePrecision::F32).then_some((precision, 64));
-        let mut memory = MemoryManager::default();
-        let allocation = api
-            .copy_tensor_admitted(
+    for precision in [
+        KvStorePrecision::F32,
+        KvStorePrecision::Tq4,
+        KvStorePrecision::Tq3,
+    ] {
+        let reference = ReferenceCpuExecutor::new();
+        let native = NativeCpuExecutor::with_settings(true, true, 1);
+        let executors: [(&dyn ProviderExecutionApi, &ReferenceCpuExecutor); 2] =
+            [(&reference, &reference), (&native, &native.inner)];
+        for (api, held_by) in executors {
+            assert!(
+                api.write_zeroed_kv_store_with_exact_head(&store, &[8, 128], precision, 64, 0)
+                    .unwrap()
+            );
+            let kept = (precision != KvStorePrecision::F32).then_some((precision, 64));
+            let mut memory = MemoryManager::default();
+            let allocation = api
+                .copy_tensor_admitted(
+                    &mut memory,
+                    &store,
+                    copy.clone(),
+                    MemoryAllocationClass::Tensor,
+                    owner(),
+                )
+                .unwrap();
+            assert_eq!(held_by.kv_store_precision(&copy), kept);
+            let admitted = memory
+                .allocations()
+                .find(|admitted| admitted.id == allocation)
+                .unwrap();
+            assert_eq!(
+                admitted.request.size_bytes,
+                held_bytes(held_by, &copy),
+                "{precision:?}"
+            );
+            assert!(api.release_admitted_tensor(&mut memory, &copy).unwrap());
+            assert_eq!(held_by.kv_store_precision(&copy), None);
+            api.write_tensor_admitted(
                 &mut memory,
-                &store,
-                copy.clone(),
+                store.clone(),
+                HostTensor::new([8, 128], vec![0.0; 1024]).unwrap(),
                 MemoryAllocationClass::Tensor,
                 owner(),
             )
             .unwrap();
-        assert_eq!(held_by.kv_store_precision(&copy), kept);
-        let admitted = memory
-            .allocations()
-            .find(|admitted| admitted.id == allocation)
-            .unwrap();
-        assert_eq!(
-            admitted.request.size_bytes,
-            held_bytes(held_by, &copy),
-            "{precision:?}"
-        );
-        assert!(api.release_admitted_tensor(&mut memory, &copy).unwrap());
-        assert_eq!(held_by.kv_store_precision(&copy), None);
-        api.write_tensor_admitted(
-            &mut memory,
-            store.clone(),
-            HostTensor::new([8, 128], vec![0.0; 1024]).unwrap(),
-            MemoryAllocationClass::Tensor,
-            owner(),
-        )
-        .unwrap();
-        assert_eq!(held_by.kv_store_precision(&store), None);
-    });
+            assert_eq!(held_by.kv_store_precision(&store), None);
+        }
+    }
 }
 
 /// The Provider has its own identity, Device and advertisements.

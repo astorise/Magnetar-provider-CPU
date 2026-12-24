@@ -300,53 +300,6 @@ Then Memory Manager records output readiness and host residency.
 
 ---
 
-### Requirement: CPU KV Stores Are Accounted At The Bytes They Hold
-
-The Reference CPU and optimized CPU Providers SHALL report, and admit a copy of,
-a KV store at the bytes it holds: its rows as f32 values, whatever its
-precision, and the column offsets of a store that is not f32. An exact row is
-one of those f32 rows and SHALL NOT be counted again. A TurboQuant precision
-therefore saves no memory on these Providers, which decode over f32 rows: they
-apply its round trip, so that its quality can be measured, and report no saving.
-
-#### Scenario: TurboQuant history admitted
-
-Given a `tq4` or `tq3` history whose codes fit the memory budget
-
-And whose f32 rows and offsets do not
-
-When Runtime admits it at the size the Provider reports
-
-Then the admission is refused.
-
-#### Scenario: Exact rows
-
-Given two TurboQuant stores of the same shape, one with exact rows
-
-When each is reported
-
-Then both have the same size.
-
-#### Scenario: Store copied
-
-Given a TurboQuant store
-
-When it is copied to another resource
-
-Then the copy is admitted at its f32 rows and offsets
-
-And keeps the store's precision.
-
-#### Scenario: Store released or replaced
-
-Given a TurboQuant store
-
-When its resource is released, or an f32 tensor is written over it
-
-Then nothing of its precision remains under that resource.
-
----
-
 ### Requirement: Reference CPU Registry Integration
 
 Reference CPU Kernels SHALL enter use through Kernel Registry validation.
@@ -709,3 +662,47 @@ The Reference CPU Provider and the optimized CPU Provider SHALL create TurboQuan
 #### Scenario: Rounded rows
 - **WHEN** a row is written into a `tq4` store
 - **THEN** reading the store returns that row's TurboQuant dequantization with the store's offsets
+
+---
+
+### Requirement: CPU Providers Report TurboQuant KV Stores At The Size They Hold
+
+The Reference CPU Provider and the optimized CPU Provider SHALL report the stored size of a non-f32 KV store as the f32 size it holds: `capacity * width` f32 values, plus one offset per column (`width` f32 values). The size SHALL NOT change with the number of exact rows, because exact rows are already among those f32 values.
+
+#### Scenario: tq4 store reported at the bytes it holds
+
+- **WHEN** a `tq4` KV store is created with capacity `C` and width `W`
+- **THEN** its reported stored size is `(C + 1) * W * 4` bytes
+- **AND** that size is larger than the compact size of the codes alone
+
+#### Scenario: f32 store reported at its values
+
+- **WHEN** an `f32` KV store is created with capacity `C` and width `W`
+- **THEN** its reported stored size is `C * W * 4` bytes, with no offset row
+
+#### Scenario: exact rows
+
+- **WHEN** a non-f32 KV store is created with some exact rows
+- **THEN** its reported stored size equals the size reported with no exact rows
+
+---
+
+### Requirement: CPU Providers Account For A TurboQuant KV Store Over Its Life
+
+The Reference CPU Provider and the optimized CPU Provider SHALL admit a copy of a non-f32 KV store at the bytes the copy holds, its column offsets included, and the copy SHALL keep the store's precision. Releasing a store, or writing an f32 tensor over it, SHALL leave nothing of its precision under its resource.
+
+#### Scenario: history admitted
+
+- **WHEN** Runtime admits a `tq4` or `tq3` history at its reported size, under a budget that fits its codes, or its f32 rows alone
+- **THEN** the admission is refused
+
+#### Scenario: store copied
+
+- **WHEN** a TurboQuant store is copied to another resource
+- **THEN** the copy is admitted at its f32 rows and its offsets
+- **AND** keeps the store's precision
+
+#### Scenario: store released or replaced
+
+- **WHEN** a TurboQuant store's resource is released, or an f32 tensor is written over it
+- **THEN** nothing of its precision remains under that resource

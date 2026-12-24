@@ -69,7 +69,7 @@ fn signed_grid(grid: u64, signs: u8, out: &mut [i8]) {
 }
 
 /// Every packed format, indexed by the code the kernels are specialized on.
-const FORMATS: [PackedWeightFormat; 16] = [
+const FORMATS: [PackedWeightFormat; 17] = [
     PackedWeightFormat::Q8_0,
     PackedWeightFormat::Q4K,
     PackedWeightFormat::Q6K,
@@ -86,6 +86,7 @@ const FORMATS: [PackedWeightFormat; 16] = [
     PackedWeightFormat::Q4_0,
     PackedWeightFormat::Iq1M,
     PackedWeightFormat::Q2_0,
+    PackedWeightFormat::Q4Zp,
 ];
 
 fn format_code(format: PackedWeightFormat) -> u8 {
@@ -191,6 +192,18 @@ fn decode(format: PackedWeightFormat, block: &[u8], run: usize, out: &mut Run) {
                 let byte = block[2 + l];
                 out.q[l] = table[usize::from(byte & 0xF)];
                 out.q[l + 16] = table[usize::from(byte >> 4)];
+            }
+            out.scale = [d, d];
+            out.min = [0.0, 0.0];
+        }
+        // `Q4_0`'s codes after a zero point of the block's own: `q - z`.
+        PackedWeightFormat::Q4Zp => {
+            let d = half(block, 0);
+            let zero = block[2] as i8;
+            for l in 0..16 {
+                let byte = block[4 + l];
+                out.q[l] = (byte & 0xF) as i8 - zero;
+                out.q[l + 16] = (byte >> 4) as i8 - zero;
             }
             out.scale = [d, d];
             out.min = [0.0, 0.0];
@@ -480,11 +493,11 @@ pub fn matmul_columns(
         ($($code:literal),*) => {
             match reader.code {
                 $($code => columns::<$code>(reader, activations, first, count, out),)*
-                _ => unreachable!("format codes are below 16"),
+                _ => unreachable!("format codes are below 17"),
             }
         };
     }
-    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 }
 
 /// [`matmul_columns`] through the generic AVX2 kernel, which decodes each run
@@ -517,11 +530,11 @@ pub(super) fn matmul_columns_generic(
                         out,
                     )
                 },)*
-                _ => unreachable!("format codes are below 16"),
+                _ => unreachable!("format codes are below 17"),
             }
         };
     }
-    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 }
 
 /// [`matmul_columns`] for format code `F`.
@@ -576,11 +589,35 @@ fn columns<const F: u8>(
                     true
                 }
                 PackedWeightFormat::Iq4Nl => {
-                    columns_iq4nl_avx2(reader, quantized, m, k, first, count, out, &IQ4_NL_VALUES);
+                    columns_iq4nl_avx2::<false>(
+                        reader,
+                        quantized,
+                        m,
+                        k,
+                        first,
+                        count,
+                        out,
+                        &IQ4_NL_VALUES,
+                    );
                     true
                 }
                 PackedWeightFormat::Q4_0 => {
-                    columns_iq4nl_avx2(reader, quantized, m, k, first, count, out, &Q4_0_VALUES);
+                    columns_iq4nl_avx2::<false>(
+                        reader,
+                        quantized,
+                        m,
+                        k,
+                        first,
+                        count,
+                        out,
+                        &Q4_0_VALUES,
+                    );
+                    true
+                }
+                PackedWeightFormat::Q4Zp => {
+                    columns_iq4nl_avx2::<true>(
+                        reader, quantized, m, k, first, count, out, &[0; 16],
+                    );
                     true
                 }
                 PackedWeightFormat::Q2_0 => {
@@ -2030,8 +2067,25 @@ unsafe fn columns_q3k_avx2(
     }
 }
 
-/// `table`'s values for 32 indices given as two 16-byte runs' worth of
-/// packed nibbles: `(first run, second run)`.
+/// Two 16-byte runs' worth of packed nibbles as their 4-bit codes, one byte
+/// each: `(first run, second run)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn nibble_pair(
+    bytes: std::arch::x86_64::__m256i,
+) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    let mask = _mm256_set1_epi8(0xF);
+    let low = _mm256_and_si256(bytes, mask);
+    let high = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask);
+    (
+        _mm256_permute2x128_si256(low, high, 0x20),
+        _mm256_permute2x128_si256(low, high, 0x31),
+    )
+}
+
+/// `table`'s values for the two runs of [`nibble_pair`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -2040,15 +2094,13 @@ fn iq4_pair(
     table: &[i8; 16],
 ) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
     use std::arch::x86_64::*;
-    let mask = _mm256_set1_epi8(0xF);
-    let low = _mm256_and_si256(bytes, mask);
-    let high = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask);
+    let (first, second) = nibble_pair(bytes);
     // SAFETY: the table holds 16 bytes.
     let table = unsafe { _mm_loadu_si128(table.as_ptr().cast()) };
     let table = _mm256_set_m128i(table, table);
     (
-        _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(low, high, 0x20)),
-        _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(low, high, 0x31)),
+        _mm256_shuffle_epi8(table, first),
+        _mm256_shuffle_epi8(table, second),
     )
 }
 
@@ -2103,11 +2155,12 @@ unsafe fn columns_iq4xs_avx2(
 
 /// Specialized `IQ4_NL`, and `Q4_0` laid out alike: two consecutive
 /// blocks' index bytes gathered into one register and mapped through
-/// `table` by `vpshufb`.
+/// `table` by `vpshufb`. With `ZP`, `Q4Zp` blocks: each block's zero point
+/// is subtracted from its codes and `table` is not read.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn columns_iq4nl_avx2(
+unsafe fn columns_iq4nl_avx2<const ZP: bool>(
     reader: &RunReader<'_>,
     quantized: &QuantizedRows,
     m: usize,
@@ -2118,7 +2171,9 @@ unsafe fn columns_iq4nl_avx2(
     table: &[i8; 16],
 ) {
     use std::arch::x86_64::*;
-    const BLOCK: usize = 18;
+    // A block is an `f16` scale, for `ZP` a zero point and a zero byte,
+    // then 16 bytes of codes.
+    let (size, codes) = if ZP { (20, 4) } else { (18, 2) };
     let runs = k / RUN;
     let mut acc = vec![_mm256_setzero_ps(); m];
     for c in 0..count {
@@ -2128,19 +2183,31 @@ unsafe fn columns_iq4nl_avx2(
         let mut u = 0;
         while u < runs {
             let pair = u + 1 < runs;
-            let block0 = &row[u * BLOCK..][..BLOCK];
-            // SAFETY: each IQ4_NL block holds 16 index bytes after its scale.
-            let low = unsafe { _mm_loadu_si128(block0.as_ptr().add(2).cast()) };
+            let block0 = &row[u * size..][..size];
+            // SAFETY: each block holds 16 code bytes from `codes`.
+            let low = unsafe { _mm_loadu_si128(block0.as_ptr().add(codes).cast()) };
             let high = if pair {
                 // SAFETY: as above, for the next block.
-                unsafe { _mm_loadu_si128(row.as_ptr().add((u + 1) * BLOCK + 2).cast()) }
+                unsafe { _mm_loadu_si128(row.as_ptr().add((u + 1) * size + codes).cast()) }
             } else {
                 _mm_setzero_si128()
             };
-            let (w0, w1) = iq4_pair(_mm256_set_m128i(high, low), table);
+            let bytes = _mm256_set_m128i(high, low);
+            let (w0, w1) = if ZP {
+                let (q0, q1) = nibble_pair(bytes);
+                let zero0 = _mm256_set1_epi8(block0[2] as i8);
+                let zero1 = _mm256_set1_epi8(if pair {
+                    row[(u + 1) * size + 2] as i8
+                } else {
+                    0
+                });
+                (_mm256_sub_epi8(q0, zero0), _mm256_sub_epi8(q1, zero1))
+            } else {
+                iq4_pair(bytes, table)
+            };
             accumulate_signed(w0, half_f16c(block0, 0), quantized, runs, u, &mut acc);
             if pair {
-                let d1 = half_f16c(&row[(u + 1) * BLOCK..][..BLOCK], 0);
+                let d1 = half_f16c(&row[(u + 1) * size..][..size], 0);
                 accumulate_signed(w1, d1, quantized, runs, u + 1, &mut acc);
             }
             u += 2;
@@ -2302,6 +2369,15 @@ unsafe fn vector_run<const F: u8>(
                 nibbles(unsafe { _mm_loadu_si128(block.as_ptr().add(2).cast()) }),
                 table,
             )
+        }
+        PackedWeightFormat::Q4Zp => {
+            let d = half_f16c(block, 0);
+            run.scale = [d, d];
+            run.min = [0.0, 0.0];
+            // SAFETY: a Q4Zp block holds 16 code bytes after its four
+            // header bytes.
+            let codes = nibbles(unsafe { _mm_loadu_si128(block.as_ptr().add(4).cast()) });
+            _mm256_sub_epi8(codes, _mm256_set1_epi8(block[2] as i8))
         }
         PackedWeightFormat::Iq4Xs => {
             // SAFETY: each IQ4_XS run holds 16 index bytes.

@@ -647,6 +647,18 @@ The optimized CPU Provider SHALL accept packed `Q4_0` weights, and its matmuls o
 - **WHEN** a matmul reads a packed `Q4_0` weight with int8 activations
 - **THEN** its result matches the Reference CPU's on the rounded activations and the dequantized weight
 
+### Requirement: Optimized CPU Provider Runs Packed Q4Zp Weights
+
+The optimized CPU Provider SHALL accept packed `Q4Zp` weights, 4-bit blocks with a zero point of their own, and its matmuls over them SHALL match the Reference CPU over their dequantized values for every zero point from 0 to 15.
+
+#### Scenario: Q4Zp matmul
+- **WHEN** a matmul reads a packed `Q4Zp` weight with int8 activations
+- **THEN** its result matches the Reference CPU's on the rounded activations and the dequantized weight
+
+#### Scenario: Largest products
+- **WHEN** every value of the weight is -15 or 15 and every activation quantizes to 127
+- **THEN** no intermediate sum saturates
+
 ### Requirement: CPU Providers Run The Layered And Latent-Attention Forms
 
 The Reference CPU Provider and the optimized CPU Provider of `providers/cpu` SHALL implement and advertise the optional operator forms the Runtime's own Reference CPU implements: the embedding `scale`; per-head and weightless `rmsnorm`; partial and YaRN `rope`; the attention `scale` and `value_head_dimension`; `concat` by heads; `moe-experts` with its activation and per-expert scale; `row-scale`; the `sigmoid`, `softcap` and `scale` activations; and a broadcasting `mul`. The optimized CPU Provider's own attention and embedding Kernels SHALL honour the forms they read, or leave the invocation to the Reference CPU Kernel.

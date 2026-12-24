@@ -2448,6 +2448,22 @@ impl ProviderExecutionApi for NativeCpuExecutor {
         ProviderExecutionApi::read_tensor(&*self.inner, id)
     }
 
+    /// Packed blocks are held once, as encoded (no Kernel keeps a repacked
+    /// copy), compact weights as their 16 bits, the others as f32. Summed,
+    /// so that nothing held under `id` goes uncounted.
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        let packed = self.state.weight(id).map(|w| w.bytes().len() as u64);
+        let compact = self
+            .state
+            .compact(id)
+            .map(|w| std::mem::size_of_val(w.bits.as_slice()) as u64);
+        let dense = ProviderExecutionApi::stored_weight_bytes(&*self.inner, id);
+        [packed, compact, dense]
+            .into_iter()
+            .flatten()
+            .reduce(|total, held| total + held)
+    }
+
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
         let packed = self.forget_packed(id);
         Ok(ProviderExecutionApi::release_tensor(&*self.inner, id)? || packed)

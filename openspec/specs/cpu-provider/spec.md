@@ -300,6 +300,53 @@ Then Memory Manager records output readiness and host residency.
 
 ---
 
+### Requirement: CPU KV Stores Are Accounted At The Bytes They Hold
+
+The Reference CPU and optimized CPU Providers SHALL report, and admit a copy of,
+a KV store at the bytes it holds: its rows as f32 values, whatever its
+precision, and the column offsets of a store that is not f32. An exact row is
+one of those f32 rows and SHALL NOT be counted again. A TurboQuant precision
+therefore saves no memory on these Providers, which decode over f32 rows: they
+apply its round trip, so that its quality can be measured, and report no saving.
+
+#### Scenario: TurboQuant history admitted
+
+Given a `tq4` or `tq3` history whose codes fit the memory budget
+
+And whose f32 rows and offsets do not
+
+When Runtime admits it at the size the Provider reports
+
+Then the admission is refused.
+
+#### Scenario: Exact rows
+
+Given two TurboQuant stores of the same shape, one with exact rows
+
+When each is reported
+
+Then both have the same size.
+
+#### Scenario: Store copied
+
+Given a TurboQuant store
+
+When it is copied to another resource
+
+Then the copy is admitted at its f32 rows and offsets
+
+And keeps the store's precision.
+
+#### Scenario: Store released or replaced
+
+Given a TurboQuant store
+
+When its resource is released, or an f32 tensor is written over it
+
+Then nothing of its precision remains under that resource.
+
+---
+
 ### Requirement: Reference CPU Registry Integration
 
 Reference CPU Kernels SHALL enter use through Kernel Registry validation.

@@ -4028,6 +4028,25 @@ impl ProviderExecutionApi for ReferenceCpuExecutor {
         ))
     }
 
+    /// The f32 values a store reads back as, whatever its precision -- an
+    /// exact head is among them -- and one offset a column when it is not
+    /// f32. The default would report the precision's compact size.
+    fn kv_store_stored_bytes(
+        &self,
+        precision: KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        _exact_rows: u64,
+    ) -> Option<u64> {
+        precision.stored_bytes(capacity, width, head_dimension)?;
+        let offsets = u64::from(precision != KvStorePrecision::F32);
+        capacity
+            .checked_add(offsets)?
+            .checked_mul(width)?
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+    }
+
     fn allocate_workspace(
         &self,
         memory: &mut MemoryManager,

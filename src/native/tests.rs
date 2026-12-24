@@ -457,6 +457,57 @@ fn packed_weights_survive_opaque_writes_and_yield_to_copies() {
     assert_eq!(executor.read_tensor(&id).unwrap(), replacement);
 }
 
+/// The Runtime admits a KV store at the size its Provider reports, so that
+/// size is the one the store holds (`quantize-kv-history` 1.2): both executors
+/// keep f32 values and a non-f32 store's offsets, counted here from their
+/// buffers.
+#[test]
+fn a_kv_store_is_reported_at_the_bytes_it_holds() {
+    let (capacity, width, head) = (8u64, 128u64, 64u64);
+    let reference = ReferenceCpuExecutor::new();
+    let native = NativeCpuExecutor::with_settings(true, true, 1);
+    let executors: [(&dyn ProviderExecutionApi, &ReferenceCpuExecutor); 2] =
+        [(&reference, &reference), (&native, &native.inner)];
+    for (api, held_by) in executors {
+        for precision in [
+            KvStorePrecision::F32,
+            KvStorePrecision::Tq4,
+            KvStorePrecision::Tq3,
+        ] {
+            for exact_rows in [0, 3] {
+                let id = TensorResourceId::new("store");
+                let created = api
+                    .write_zeroed_kv_store_with_exact_head(
+                        &id,
+                        &[capacity, width],
+                        precision,
+                        head,
+                        exact_rows,
+                    )
+                    .unwrap();
+                assert!(created);
+                let values = held_by.storage.lock().unwrap()[&id].data.len();
+                let offsets = held_by
+                    .turboquant_stores
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map_or(0, |state| state.offsets.len());
+                assert_eq!(
+                    api.kv_store_stored_bytes(precision, capacity, width, head, exact_rows),
+                    Some(((values + offsets) * std::mem::size_of::<f32>()) as u64),
+                    "{precision:?}, {exact_rows} exact rows"
+                );
+            }
+        }
+        // Heads a precision cannot hold have no size.
+        assert_eq!(
+            api.kv_store_stored_bytes(KvStorePrecision::Tq4, capacity, 96, 48, 0),
+            None
+        );
+    }
+}
+
 /// The Provider has its own identity, Device and advertisements.
 #[test]
 fn provider_identity_is_distinct() {

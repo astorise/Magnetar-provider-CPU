@@ -231,6 +231,14 @@ fn native_controls_in_fresh_processes() {
         if mode == "scalar" {
             assert_eq!(simd_level(), SimdLevel::Scalar);
         } else if simd_level() != SimdLevel::Avx2 {
+            // GitHub Actions sets `CI` in every step, and the reusable CI
+            // workflow runs `cargo test` there: a runner without AVX2 must fail,
+            // not skip the paired kernels unseen.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "AVX2 kernels untested on a CI runner: SIMD level {:?}",
+                simd_level()
+            );
             eprintln!("SKIP AVX2: requires x86_64 AVX2, FMA and F16C");
             return;
         }
@@ -261,6 +269,41 @@ fn native_controls_in_fresh_processes() {
             .status()
             .unwrap();
         assert!(status.success(), "native controls failed for {mode}");
+    }
+}
+
+/// `Q4Zp` blocks with negative scales (the sign bit of each `f16` scale
+/// set, which `packed()` never draws): the packed matmuls match the
+/// Reference CPU over the dequantized values, on both activation paths.
+#[test]
+fn q4_zp_negative_scales_match_the_reference_cpu() {
+    let (k, n) = (256_u64, 9_u64);
+    let mut bytes = packed(PackedWeightFormat::Q4Zp, n, k, true, 61)
+        .bytes()
+        .to_vec();
+    for block in bytes.as_chunks_mut::<20>().0 {
+        // `f16` scale, little endian: its sign is the top bit of the second byte.
+        block[1] |= 0x80;
+    }
+    let weight = PackedWeight::new(PackedWeightFormat::Q4Zp, n, k, true, bytes).unwrap();
+    let dense = weight.dequantize();
+    assert!(dense.data.iter().any(|&value| value < 0.0));
+    for (int8, threads) in [(true, 1), (false, 2)] {
+        let state = state(int8, threads);
+        for m in [1_u64, 3] {
+            let a = activations(m, k, 62 + m as u32);
+            let expected = if int8 {
+                matmul(&int8_rounded(&a), &dense, false, false).unwrap()
+            } else {
+                matmul(&a, &dense, false, false).unwrap()
+            };
+            let actual = state.packed_matmul(&a, &weight).unwrap();
+            assert_close(
+                &actual,
+                &expected,
+                &format!("Q4Zp negative scales, int8 {int8}, m {m}"),
+            );
+        }
     }
 }
 

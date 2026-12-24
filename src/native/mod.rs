@@ -137,8 +137,9 @@ impl Encoding {
 }
 
 /// A dense weight whose every value is exactly a bfloat16 value, or exactly
-/// a finite F16 value, held as those values' bits (`speed-up-dense-cpu-matmuls`): half the
-/// bytes of f32, every value unchanged.
+/// a finite F16 value, held as those values' bits
+/// (`speed-up-dense-cpu-matmuls`): half the bytes of f32, every value
+/// unchanged.
 ///
 /// A weight with more rows than columns is held transposed, so its stored
 /// rows are its longer dimension: a decode step's matmul streams a few

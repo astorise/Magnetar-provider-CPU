@@ -65,7 +65,21 @@ Additive: a new Provider, unselected unless policy resolves it. Rollback is not 
 
 ## Recorded decision: size of TurboQuant KV stores
 
-The CPU Provider reports the f32 size it holds today; it is meant to follow the Reference CPU of astorise/Magnetar and keep TurboQuant stores as codes, at which point the report becomes the compact size plus offsets; until then admission of a tq3/tq4 store is about 7 to 9 times larger than the codes alone.
+Both executors hold a `tq4` or `tq3` KV store as its codes (packed indices and an f32 norm per head row), one f32 offset per column and its exact rows as f32, like the Reference CPU of astorise/Magnetar (`StoredTensor::Compact`), and report exactly those bytes. A store id is in one map, as a compact store or as an f32 tensor, never both. `bf16`, `q8_0`, `q4_0` and `q2_0` stores are still held as f32 values with their round trip and are reported as before; moving them to codes is not part of this decision.
+
+Admission at head 64, capacity 256, width 128 (two heads), no exact rows: `tq4` 131,584 bytes before (`(C + 1) * W * 4`), 18,944 after (18,432 codes plus 512 offsets); `tq3` 131,584 before, 14,848 after (14,336 plus 512). A head row is 36 or 28 bytes against 256 in f32. Exact rows are now held beside the codes as f32 and reported, `min(exact_rows, C) * W * 4` more; before they were inside the f32 buffer and added nothing.
+
+Reading a compact store: the optimized `attention` Kernel expands the rows it reads for the call alone (the last `window_size` ones for a sliding window), across the pool, into a buffer freed with the call; every other Kernel, and the Reference CPU Kernels, read the whole store through `read_tensor`, which expands it into a copy for the call. The alternative, a decoded f32 cache beside the codes, was rejected: it would hold the f32 size again and make admission a lie.
+
+Measured on the 4-core host (release build, `attention` Kernel, one query over 4096 cached keys, 4 heads of 64, 2 KV heads, K and V compact, a counting allocator around 50 calls):
+
+| K store | at rest, one store | one step | transient peak during a step |
+| --- | --- | --- | --- |
+| f32 | 2,097,152 B | 0.23 ms | 68,697 B |
+| `tq4` | 295,424 B | 2.6 ms | 4,263,001 B |
+| `tq3` | 229,888 B | 3.3 ms | 4,263,001 B |
+
+The expansion costs about ten times the f32 step at 4096 keys (a first version that allocated per head and ran on one thread took 14.7 ms), and the transient peak is K and V's live rows in f32 (`2 * 4096 * 128 * 4` bytes plus the weights vector), freed at the end of the call, a fraction of what the f32 stores hold for the whole history of every layer. The cost is the price of the compact size on constrained hosts; the next step, if decode time matters more than memory, is a Kernel that reads codes directly (a fused unpack-and-dot per head row) rather than a decoded cache. That is not measured here.
 
 ## Open Questions
 

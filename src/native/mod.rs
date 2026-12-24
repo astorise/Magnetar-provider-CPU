@@ -2417,6 +2417,7 @@ impl ProviderExecutionApi for NativeCpuExecutor {
         if !self.packed_weights {
             return Ok(ExpertTableWrite::Declined);
         }
+        self.forget_packed(&id);
         self.inner.storage.lock().unwrap().remove(&id);
         self.state
             .experts
@@ -2435,6 +2436,7 @@ impl ProviderExecutionApi for NativeCpuExecutor {
         if !self.packed_weights {
             return Ok(PackedWeightWrite::Declined);
         }
+        self.forget_packed(&id);
         self.inner.storage.lock().unwrap().remove(&id);
         self.state
             .packed

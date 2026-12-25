@@ -3,6 +3,7 @@
 use super::*;
 use magnetar_graph::memory::MemoryManagerConfig;
 use magnetar_provider_api::Q4_ZP_MAX_ZERO_POINT;
+use magnetar_provider_api::f16_to_f32;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
 const FORMATS: [PackedWeightFormat; 17] = [
@@ -1147,6 +1148,125 @@ fn bf16_values(rows: u64, cols: u64, seed: u32) -> HostTensor {
     HostTensor::new([rows, cols], data).unwrap()
 }
 
+/// A `rows x cols` matrix of exact F16 values that are not all bfloat16
+/// ones: most in [-2, 2], with subnormals of both signs, -0.0, and the
+/// largest finite value of either sign in two corners. The subnormals are
+/// multiples of 2^-21, so a scale of 1/8 keeps every value exact.
+fn f16_values(rows: u64, cols: u64, seed: u32) -> HostTensor {
+    let unit = f32::from_bits(0x3380_0000); // 2^-24
+    let mut data: Vec<f32> = activations(rows, cols, seed)
+        .data
+        .iter()
+        .map(|&value| f32::from_bits((value * 2.0).to_bits() & 0xffff_e000))
+        .collect();
+    for (index, value) in data.iter_mut().enumerate() {
+        match index % 97 {
+            1 => *value = 24.0 * unit,
+            2 => *value = -1016.0 * unit,
+            3 => *value = -0.0,
+            _ => {}
+        }
+    }
+    let last = data.len() - 1;
+    data[0] = 65504.0;
+    data[last] = -65504.0;
+    HostTensor::new([rows, cols], data).unwrap()
+}
+
+/// The encodings a compact weight can have.
+const ENCODINGS: [Encoding; 2] = [Encoding::Bf16, Encoding::F16];
+
+fn compact_values(encoding: Encoding, rows: u64, cols: u64, seed: u32) -> HostTensor {
+    match encoding {
+        Encoding::Bf16 => bf16_values(rows, cols, seed),
+        Encoding::F16 => f16_values(rows, cols, seed),
+    }
+}
+
+/// The compact bits of values exact in `encoding`.
+fn compact_bits(encoding: Encoding, values: &[f32]) -> Vec<u16> {
+    let exact = match encoding {
+        Encoding::Bf16 => dense::exact_bf16_bits,
+        Encoding::F16 => dense::exact_f16_bits,
+    };
+    values.iter().map(|&value| exact(value).unwrap()).collect()
+}
+
+/// [`assert_close`], large values compared relative to themselves so that
+/// the products of the largest F16 values do not widen the others'
+/// tolerance.
+fn assert_close_each(actual: &HostTensor, expected: &HostTensor, what: &str) {
+    const LARGE: f32 = 100.0;
+    assert_eq!(actual.shape, expected.shape, "{what}");
+    let scale = expected
+        .data
+        .iter()
+        .map(|e| e.abs())
+        .filter(|&e| e <= LARGE)
+        .fold(1.0_f32, f32::max);
+    for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+        let scale = if e.abs() > LARGE { e.abs() } else { scale };
+        assert!(
+            (a - e).abs() <= 2e-5 * scale,
+            "{what}: index {index}: {a} vs {e} (scale {scale})"
+        );
+    }
+}
+
+fn assert_same_bits(actual: &[f32], expected: &[f32], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}");
+    for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            e.to_bits(),
+            "{what}: index {index}: {a} vs {e}"
+        );
+    }
+}
+
+/// Every F16 pattern is recognised from its value, the non-finite ones are
+/// refused, and so are the f32 values around each exact one.
+#[test]
+fn every_f16_pattern_round_trips() {
+    for bits in 0..=u16::MAX {
+        let value = f16_to_f32(bits);
+        if !value.is_finite() {
+            assert_eq!(dense::exact_f16_bits(value), None, "{bits:#06x}");
+            continue;
+        }
+        assert_eq!(dense::exact_f16_bits(value), Some(bits), "{bits:#06x}");
+        // One f32 step either way, and the lowest bit a normal F16 lacks.
+        for near in [
+            value.to_bits().wrapping_add(1),
+            value.to_bits().wrapping_sub(1),
+            value.to_bits() ^ 0x1000,
+        ] {
+            let near = f32::from_bits(near);
+            // For a subnormal, that bit can be a whole step of 2^-24.
+            if let Some(found) = dense::exact_f16_bits(near) {
+                assert_eq!(f16_to_f32(found).to_bits(), near.to_bits(), "{near:e}");
+                assert!(
+                    value.abs() < 2.0_f32.powi(-14),
+                    "{near:e} beside {bits:#06x}"
+                );
+            }
+        }
+    }
+    for value in [
+        65505.0,
+        65520.0,
+        65536.0,
+        f32::MAX,
+        2.0_f32.powi(-25),
+        3.0 * 2.0_f32.powi(-25),
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+    ] {
+        assert_eq!(dense::exact_f16_bits(value), None, "{value:e}");
+        assert_eq!(dense::exact_f16_bits(-value), None, "-{value:e}");
+    }
+}
+
 /// `speed-up-dense-cpu-matmuls`: dense products against compact and f32
 /// weights, used transposed or not, match the Reference CPU matmul, with
 /// and without the vector kernels, for decode and prefill row counts and
@@ -1163,14 +1283,18 @@ fn dense_matmuls_match_the_reference_cpu() {
             (8, 96, 33),
             (5, 9, 8),
         ] {
-            for transpose_b in [false, true] {
+            for (transpose_b, encoding) in [false, true]
+                .into_iter()
+                .flat_map(|transpose_b| ENCODINGS.map(|encoding| (transpose_b, encoding)))
+            {
                 let a = activations(m, k, 81 + m as u32);
                 let shape = if transpose_b { [n, k] } else { [k, n] };
-                let b = bf16_values(shape[0], shape[1], 83 + n as u32);
+                let b = compact_values(encoding, shape[0], shape[1], 83 + n as u32);
                 let expected = matmul(&a, &b, false, transpose_b).unwrap();
-                let bits: Vec<u16> = b.data.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-                for values in [dense::Values::F32(&b.data), dense::Values::Bf16(&bits)] {
-                    let actual = state
+                let bits = compact_bits(encoding, &b.data);
+                let what = format!("{encoding:?} {m}x{k}x{n}, transposed {transpose_b}");
+                let pooled = |values| {
+                    state
                         .dense_product(
                             &a,
                             values,
@@ -1178,98 +1302,127 @@ fn dense_matmuls_match_the_reference_cpu() {
                             transpose_b,
                         )
                         .expect("handled natively")
-                        .unwrap();
-                    assert_close(
-                        &actual,
-                        &expected,
-                        &format!("{m}x{k}x{n}, transposed {transpose_b}, {threads} thread(s)"),
-                    );
-                    for (level, what) in [(SimdLevel::Scalar, "scalar"), (simd_level(), "simd")] {
-                        let count = n as usize;
-                        let mut out = vec![0.0_f32; m as usize * count];
-                        if transpose_b {
-                            dense::output_major(
-                                level, &a.data, m as usize, k as usize, values, 0, count, &mut out,
-                            );
-                        } else {
-                            dense::input_major(
-                                level,
-                                &a.data,
-                                m as usize,
-                                k as usize,
-                                0..k as usize,
-                                values,
-                                count,
-                                0,
-                                count,
-                                &mut out,
-                            );
-                        }
-                        assert_close(
-                            &HostTensor::new([m, n], out).unwrap(),
-                            &expected,
-                            &format!("{m}x{k}x{n}, transposed {transpose_b}, {what}"),
+                        .unwrap()
+                };
+                let kernel = |level, values| {
+                    let count = n as usize;
+                    let mut out = vec![0.0_f32; m as usize * count];
+                    if transpose_b {
+                        dense::output_major(
+                            level, &a.data, m as usize, k as usize, values, 0, count, &mut out,
+                        );
+                    } else {
+                        dense::input_major(
+                            level,
+                            &a.data,
+                            m as usize,
+                            k as usize,
+                            0..k as usize,
+                            values,
+                            count,
+                            0,
+                            count,
+                            &mut out,
                         );
                     }
+                    HostTensor::new([m, n], out).unwrap()
+                };
+                let wide = dense::Values::F32(&b.data);
+                let compact = encoding.view(&bits);
+                // The compact kernels are the f32 ones but for the load.
+                assert_close_each(&pooled(wide), &expected, &what);
+                assert_same_bits(
+                    &pooled(compact).data,
+                    &pooled(wide).data,
+                    &format!("{what}, {threads} thread(s)"),
+                );
+                for level in [SimdLevel::Scalar, simd_level()] {
+                    let f32s = kernel(level, wide);
+                    assert_close_each(&f32s, &expected, &format!("{what}, {level:?}"));
+                    assert_same_bits(
+                        &kernel(level, compact).data,
+                        &f32s.data,
+                        &format!("{what}, {level:?}"),
+                    );
                 }
             }
         }
     }
 }
 
-/// A Model Instance weight of exact bfloat16 values is stored compact and
-/// reads back unchanged; an inexact or small one, or any with compact
+/// A Model Instance weight of exact bfloat16 or F16 values is stored compact
+/// and reads back unchanged; an inexact or small one, or any with compact
 /// weights off, stays f32; a later write replaces a compact weight.
 #[test]
-fn exact_bfloat16_weights_are_stored_compact() {
-    let id = TensorResourceId::new("w");
-    let weight = bf16_values(256, 256, 91);
-    let executor = NativeCpuExecutor::with_settings(true, true, 2);
-    executor
-        .write_weight_tensor(id.clone(), weight.clone())
-        .unwrap();
-    assert!(executor.is_compact(&id));
-    assert!(
-        !executor
-            .reference()
-            .storage
-            .lock()
-            .unwrap()
-            .contains_key(&id)
-    );
-    assert_eq!(executor.read_tensor(&id).unwrap(), weight);
-    assert_eq!(executor.resident_shape(&id).unwrap(), vec![256, 256]);
-    assert!(matches!(
-        executor.read_tensor_value(&id),
-        Some(TensorValue::Opaque)
-    ));
-    // Writing back the `Opaque` value keeps it; a new value replaces it.
-    executor
-        .write_tensor_value(id.clone(), TensorValue::Opaque)
-        .unwrap();
-    assert!(executor.is_compact(&id));
-    let replacement = activations(256, 256, 92);
-    executor
-        .write_tensor(id.clone(), replacement.clone())
-        .unwrap();
-    assert!(!executor.is_compact(&id));
-    assert_eq!(executor.read_tensor(&id).unwrap(), replacement);
+fn exact_bfloat16_and_f16_weights_are_stored_compact() {
+    for encoding in ENCODINGS {
+        let id = TensorResourceId::new("w");
+        // More rows than columns: held transposed.
+        let weight = compact_values(encoding, 320, 256, 91);
+        let executor = NativeCpuExecutor::with_settings(true, true, 2);
+        executor
+            .write_weight_tensor(id.clone(), weight.clone())
+            .unwrap();
+        assert_eq!(executor.state.compact(&id).unwrap().encoding, encoding);
+        assert!(
+            !executor
+                .reference()
+                .storage
+                .lock()
+                .unwrap()
+                .contains_key(&id)
+        );
+        let read = executor.read_tensor(&id).unwrap();
+        assert_eq!(read.shape, weight.shape);
+        assert_same_bits(&read.data, &weight.data, &format!("{encoding:?}"));
+        assert_eq!(executor.resident_shape(&id).unwrap(), vec![320, 256]);
+        assert!(matches!(
+            executor.read_tensor_value(&id),
+            Some(TensorValue::Opaque)
+        ));
+        // Writing back the `Opaque` value keeps it; a new value replaces it.
+        executor
+            .write_tensor_value(id.clone(), TensorValue::Opaque)
+            .unwrap();
+        assert!(executor.is_compact(&id));
+        let replacement = activations(320, 256, 92);
+        executor
+            .write_tensor(id.clone(), replacement.clone())
+            .unwrap();
+        assert!(!executor.is_compact(&id));
+        assert_eq!(executor.read_tensor(&id).unwrap(), replacement);
 
-    let inexact = TensorResourceId::new("inexact");
-    executor
-        .write_weight_tensor(inexact.clone(), activations(256, 256, 93))
-        .unwrap();
-    assert!(!executor.is_compact(&inexact));
-    let small = TensorResourceId::new("small");
-    executor
-        .write_weight_tensor(small.clone(), bf16_values(4, 64, 94))
-        .unwrap();
-    assert!(!executor.is_compact(&small));
-    let mut off = NativeCpuExecutor::with_settings(true, true, 1);
-    off.compact_weights = false;
-    off.write_weight_tensor(id.clone(), weight).unwrap();
-    assert!(!off.is_compact(&id));
-    assert!(executor.release_tensor(&inexact).unwrap());
+        let small = TensorResourceId::new("small");
+        executor
+            .write_weight_tensor(small.clone(), compact_values(encoding, 4, 64, 94))
+            .unwrap();
+        assert!(!executor.is_compact(&small));
+        let mut off = NativeCpuExecutor::with_settings(true, true, 1);
+        off.compact_weights = false;
+        off.write_weight_tensor(id.clone(), weight).unwrap();
+        assert!(!off.is_compact(&id));
+    }
+
+    // One value neither type holds, after values the type does, keeps f32:
+    // an F16 value's neighbour, an infinity among F16 values, and a value
+    // only bfloat16 holds among values only F16 holds.
+    let executor = NativeCpuExecutor::with_settings(true, true, 1);
+    let spoiled = |value: f32| {
+        let mut weight = f16_values(256, 256, 93);
+        weight.data[40_000] = value;
+        weight
+    };
+    for (name, weight) in [
+        ("random", activations(256, 256, 93)),
+        ("neighbour", spoiled(f32::from_bits(1.5_f32.to_bits() + 1))),
+        ("infinity", spoiled(f32::INFINITY)),
+        ("bfloat16 only", spoiled(2.0_f32.powi(100))),
+    ] {
+        let id = TensorResourceId::new(name);
+        executor.write_weight_tensor(id.clone(), weight).unwrap();
+        assert!(!executor.is_compact(&id), "{name}");
+        assert!(executor.release_tensor(&id).unwrap(), "{name}");
+    }
 }
 
 /// The matmul family and the embedding lookup read compact weights in
@@ -1282,20 +1435,22 @@ fn matmul_kernels_and_lookups_read_compact_weights() {
     for (rows, cols) in [(640_u64, 128_u64), (128, 640)] {
         for transpose_b in [true, false] {
             for m in [1_u64, 3] {
-                compact_weight_reads(rows, cols, transpose_b, m);
+                for encoding in ENCODINGS {
+                    compact_weight_reads(encoding, rows, cols, transpose_b, m);
+                }
             }
         }
     }
 
-    fn compact_weight_reads(rows: u64, cols: u64, transpose_b: bool, m: u64) {
-        let what = format!("[{rows}, {cols}], transposed {transpose_b}, {m} row(s)");
+    fn compact_weight_reads(encoding: Encoding, rows: u64, cols: u64, transpose_b: bool, m: u64) {
+        let what = format!("{encoding:?} [{rows}, {cols}], transposed {transpose_b}, {m} row(s)");
         let executor = NativeCpuExecutor::with_settings(true, true, 2);
         let (k, n) = if transpose_b {
             (cols, rows)
         } else {
             (rows, cols)
         };
-        let weight = bf16_values(rows, cols, 101);
+        let weight = compact_values(encoding, rows, cols, 101);
         let ids = ["a", "w", "bias", "residual", "ids"].map(TensorResourceId::new);
         executor
             .write_weight_tensor(ids[1].clone(), weight.clone())
@@ -1333,7 +1488,7 @@ fn matmul_kernels_and_lookups_read_compact_weights() {
                 .run(executor.reference(), &invocation)
                 .expect("handled natively")
                 .unwrap();
-            assert_close(&actual, &expected, &format!("{kernel}, {what}"));
+            assert_close_each(&actual, &expected, &format!("{kernel}, {what}"));
         }
         // The weight as an embedding table: rows gathered exactly.
         let tokens = HostTensor::new([3], vec![5.0, 0.0, (rows - 1) as f32]).unwrap();
@@ -1346,51 +1501,59 @@ fn matmul_kernels_and_lookups_read_compact_weights() {
             .run(executor.reference(), &invocation)
             .expect("handled natively")
             .unwrap();
-        assert_eq!(
-            actual,
-            embedding_lookup(&weight, &tokens).unwrap(),
-            "{what}"
-        );
+        let expected = embedding_lookup(&weight, &tokens).unwrap();
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        assert_same_bits(&actual.data, &expected.data, &what);
         // Nothing but the read-back above was expanded to f32.
         assert_eq!(executor.state.materialized.lock().unwrap().0, 1, "{what}");
     }
 }
 
-/// Diagnostic: a decode-step dense matmul's time and weight bandwidth,
-/// compact and f32, output-major (a transposed checkpoint weight) and
-/// input-major.
+/// Diagnostic: a decode-step dense matmul's best time and weight bandwidth,
+/// the same values stored compact and f32, for bfloat16 and F16 values,
+/// output-major (a transposed checkpoint weight) and input-major.
+/// `MAGNETAR_CPU_BENCH_ROWS` sets the activation rows and
+/// `MAGNETAR_CPU_BENCH_THREADS` the threads.
 #[test]
 #[ignore = "timing diagnostic"]
 fn dense_matmul_bandwidth() {
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let setting = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(default)
+    };
+    let available = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = setting("MAGNETAR_CPU_BENCH_THREADS", available);
+    let rows = setting("MAGNETAR_CPU_BENCH_ROWS", 1) as u64;
     let state = state(false, threads);
     println!("{threads} threads, {:?}", simd_level());
-    let rows = std::env::var("MAGNETAR_CPU_BENCH_ROWS")
-        .ok()
-        .and_then(|rows| rows.parse::<u64>().ok())
-        .unwrap_or(1);
     for (k, n) in [(896_u64, 4864_u64), (4864, 896), (896, 151_936)] {
         let a = activations(rows, k, 111);
-        for transpose_b in [true, false] {
+        for (transpose_b, encoding) in [true, false]
+            .into_iter()
+            .flat_map(|transpose_b| ENCODINGS.map(|encoding| (transpose_b, encoding)))
+        {
             let shape = if transpose_b { [n, k] } else { [k, n] };
-            let b = bf16_values(shape[0], shape[1], 112);
-            let bits: Vec<u16> = b.data.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            let b = compact_values(encoding, shape[0], shape[1], 112);
+            let bits = compact_bits(encoding, &b.data);
             for (values, bytes, what) in [
                 (dense::Values::F32(&b.data), b.data.len() * 4, "f32"),
-                (dense::Values::Bf16(&bits), bits.len() * 2, "bf16"),
+                (encoding.view(&bits), bits.len() * 2, "compact"),
             ] {
                 let shape = [shape[0] as usize, shape[1] as usize];
                 state.dense_product(&a, values, shape, transpose_b);
-                let repeats = 20;
-                let start = std::time::Instant::now();
-                for _ in 0..repeats {
-                    state.dense_product(&a, values, shape, transpose_b);
+                let mut best = f64::MAX;
+                for _ in 0..40 {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(state.dense_product(&a, values, shape, transpose_b));
+                    best = best.min(start.elapsed().as_secs_f64());
                 }
-                let seconds = start.elapsed().as_secs_f64() / f64::from(repeats);
                 println!(
-                    "{what} [{rows}, {k}] x [{k}, {n}] transposed {transpose_b}: {:.3} ms ({:.1} GB/s)",
-                    seconds * 1e3,
-                    bytes as f64 / seconds / 1e9
+                    "{encoding:?} values as {what} [{rows}, {k}] x [{k}, {n}] transposed \
+                     {transpose_b}: {:.3} ms ({:.1} GB/s)",
+                    best * 1e3,
+                    bytes as f64 / best / 1e9
                 );
             }
         }
@@ -1425,16 +1588,16 @@ fn pool_and_streamed_matmul_costs() {
     for (k, n) in [(896_u64, 4864_u64), (4864, 896), (896, 896), (896, 128)] {
         let a = activations(rows, k, 121);
         let count = (400_000_000 / (n * k * 2)).clamp(4, 256);
-        let weights: Vec<Vec<u16>> = (0..count)
-            .map(|seed| {
-                bf16_values(n, k, 122 + seed as u32)
-                    .data
-                    .iter()
-                    .map(|v| (v.to_bits() >> 16) as u16)
-                    .collect()
-            })
-            .collect();
-        for transpose_b in [true, false] {
+        for (encoding, transpose_b) in ENCODINGS
+            .into_iter()
+            .flat_map(|encoding| [(encoding, true), (encoding, false)])
+        {
+            let weights: Vec<Vec<u16>> = (0..count)
+                .map(|seed| {
+                    let values = compact_values(encoding, n, k, 122 + seed as u32);
+                    compact_bits(encoding, &values.data)
+                })
+                .collect();
             let shape = if transpose_b {
                 [n as usize, k as usize]
             } else {
@@ -1444,12 +1607,12 @@ fn pool_and_streamed_matmul_costs() {
             for _ in 0..3 {
                 let start = std::time::Instant::now();
                 for bits in &weights {
-                    state.dense_product(&a, dense::Values::Bf16(bits), shape, transpose_b);
+                    state.dense_product(&a, encoding.view(bits), shape, transpose_b);
                 }
                 best = best.min(start.elapsed().as_secs_f64() / count as f64);
             }
             println!(
-                "streamed bf16 [{rows}, {k}] x [{k}, {n}] {}: {:.3} ms ({:.1} GB/s)",
+                "streamed {encoding:?} [{rows}, {k}] x [{k}, {n}] {}: {:.3} ms ({:.1} GB/s)",
                 if transpose_b {
                     "output-major"
                 } else {
@@ -1560,7 +1723,7 @@ fn row_streamed_matmul_costs() {
 }
 
 /// Diagnostic: the matmuls of a Qwen2.5-0.5B decode step in their order,
-/// on distinct bfloat16 weights in their stored layouts (24 layers and a
+/// on distinct bfloat16 then F16 weights in their stored layouts (24 layers and a
 /// tied LM head, about 1 GB), so each reads its weight from memory as in a
 /// real step: one product at a time (the gated MLP's two then their
 /// activation), against the query, key and value projections in one pool
@@ -1570,6 +1733,12 @@ fn row_streamed_matmul_costs() {
 #[test]
 #[ignore = "diagnostic: allocates about 1 GB"]
 fn decode_step_matmul_costs() {
+    for encoding in ENCODINGS {
+        decode_step_costs(encoding);
+    }
+}
+
+fn decode_step_costs(encoding: Encoding) {
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
     let state = state(false, threads);
     let mut seed = 0x9e37_79b9_u32;
@@ -1579,7 +1748,8 @@ fn decode_step_matmul_costs() {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
-                // A bfloat16 of magnitude below 2, either sign.
+                // A bfloat16 of magnitude below 2 (an F16 in [1, 2)),
+                // either sign.
                 0x3c00 | (seed as u16 & 0x83ff)
             })
             .collect();
@@ -1589,6 +1759,7 @@ fn decode_step_matmul_costs() {
             rows,
             cols,
             transposed: rows > cols,
+            encoding,
             bits,
         }
     };
@@ -1618,23 +1789,13 @@ fn decode_step_matmul_costs() {
     let wide = activations(1, 4864, 302);
     fn plan<'w>(state: &NativeState, a: &HostTensor, w: &'w CompactWeight) -> DenseProduct<'w> {
         state
-            .dense_plan(
-                a,
-                dense::Values::Bf16(&w.bits),
-                w.stored_shape(),
-                w.transposed,
-            )
+            .dense_plan(a, w.values(), w.stored_shape(), w.transposed)
             .unwrap()
     }
     let plan = |a: &HostTensor, w| plan(&state, a, w);
     let product = |a: &HostTensor, w: &CompactWeight| {
         state
-            .dense_product(
-                a,
-                dense::Values::Bf16(&w.bits),
-                w.stored_shape(),
-                w.transposed,
-            )
+            .dense_product(a, w.values(), w.stored_shape(), w.transposed)
             .unwrap()
             .unwrap()
     };
@@ -1704,7 +1865,7 @@ fn decode_step_matmul_costs() {
     let measured = (steps - 2) as f64;
     for (key, seconds) in &totals {
         println!(
-            "decode step {key}: {:.3} ms per step",
+            "decode step {encoding:?} {key}: {:.3} ms per step",
             seconds / measured * 1e3
         );
     }
@@ -1745,7 +1906,10 @@ fn replayed_product_groups_match_products_run_one_by_one() {
     let id = |name: &str| TensorResourceId::new(name);
     // Every weight past `COMPACT_WEIGHT_MIN_ELEMENTS`.
     let k = 1024_u64;
-    for m in [1_u64, 3] {
+    for (m, encoding) in [1_u64, 3]
+        .into_iter()
+        .flat_map(|m| ENCODINGS.map(|encoding| (m, encoding)))
+    {
         // (kernel, output, input, input width, outputs, third input): a
         // query projection held input-major, a key projection held
         // transposed (more rows than columns), a product of the query
@@ -1781,10 +1945,11 @@ fn replayed_product_groups_match_products_run_one_by_one() {
         let setup = |executor: &NativeCpuExecutor, x: &HostTensor| {
             for (seed, &(_, output, _, width, n, third)) in steps.iter().enumerate() {
                 let weight = id(&format!("w_{output}"));
+                let values = compact_values(encoding, width, n, 140 + seed as u32);
                 executor
-                    .write_weight_tensor(weight.clone(), bf16_values(width, n, 140 + seed as u32))
+                    .write_weight_tensor(weight.clone(), values)
                     .unwrap();
-                assert!(executor.is_compact(&weight));
+                assert_eq!(executor.state.compact(&weight).unwrap().encoding, encoding);
                 if let Some(third) = third.filter(|third| *third != "x") {
                     executor
                         .write_tensor(id(third), activations(1, n, 150 + seed as u32))
@@ -1836,13 +2001,13 @@ fn replayed_product_groups_match_products_run_one_by_one() {
                 replayed.read_tensor(&id(output)).unwrap(),
                 one_by_one.read_tensor(&id(output)).unwrap(),
             );
-            assert_eq!(got.shape, want.shape, "{output}, {m} row(s)");
+            assert_eq!(got.shape, want.shape, "{output}, {m} row(s), {encoding:?}");
             assert!(
                 got.data
                     .iter()
                     .zip(&want.data)
                     .all(|(x, y)| x.to_bits() == y.to_bits()),
-                "{output}, {m} row(s): the grouped replay's values differ"
+                "{output}, {m} row(s), {encoding:?}: the grouped replay's values differ"
             );
         }
     }
@@ -2000,14 +2165,16 @@ fn replayed_prefills_skip_their_padding_rows() {
     use magnetar_core::operator::OperatorAttributeValue as Value;
     let executor = NativeCpuExecutor::with_settings(true, true, 2);
     let (k, n) = (128_u64, 512_u64);
-    let weight = bf16_values(n, k, 141);
     let ids = ["a", "w"].map(TensorResourceId::new);
-    executor
-        .write_weight_tensor(ids[1].clone(), weight.clone())
-        .unwrap();
     let attributes = BTreeMap::from([("transpose_b".to_string(), Value::Boolean(true))]);
     let invocation = invocation_reading("matmul", &[&ids[0], &ids[1]]).with_attributes(attributes);
-    for (rows, padding, live) in [(8_u64, 3_usize, 5_u64), (1, 3, 1), (3, 3, 3)] {
+    for (encoding, (rows, padding, live)) in ENCODINGS.into_iter().flat_map(|encoding| {
+        [(8_u64, 3_usize, 5_u64), (1, 3, 1), (3, 3, 3)].map(|case| (encoding, case))
+    }) {
+        let weight = compact_values(encoding, n, k, 141);
+        executor
+            .write_weight_tensor(ids[1].clone(), weight.clone())
+            .unwrap();
         let a = activations(rows, k, 142);
         executor.reference().write_tensor(ids[0].clone(), a.clone());
         executor
@@ -2026,10 +2193,10 @@ fn replayed_prefills_skip_their_padding_rows() {
         let expected = matmul(&a, &weight, false, true).unwrap();
         assert_eq!(actual.shape, expected.shape);
         let split = (live * n) as usize;
-        assert_close(
+        assert_close_each(
             &HostTensor::new([live, n], actual.data[..split].to_vec()).unwrap(),
             &HostTensor::new([live, n], expected.data[..split].to_vec()).unwrap(),
-            &format!("{rows} rows, padding {padding}"),
+            &format!("{encoding:?}, {rows} rows, padding {padding}"),
         );
         assert!(actual.data[split..].iter().all(|&value| value == 0.0));
     }
@@ -2038,7 +2205,7 @@ fn replayed_prefills_skip_their_padding_rows() {
 /// Both vector widths of the dense kernels (AVX2, and AVX-512F where the
 /// host has it) match the Reference CPU matmul, for decode and prefill row
 /// counts, inner and outer sizes off a multiple of either width, both
-/// layouts and both weight encodings.
+/// layouts, f32 weights and both compact encodings.
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn both_vector_widths_match_the_reference_cpu() {
@@ -2055,15 +2222,18 @@ fn both_vector_widths_match_the_reference_cpu() {
         (8, 136, 40),
         (5, 9, 17),
     ] {
-        for transpose_b in [false, true] {
+        for (transpose_b, encoding) in [false, true]
+            .into_iter()
+            .flat_map(|transpose_b| ENCODINGS.map(|encoding| (transpose_b, encoding)))
+        {
             let a = activations(m, k, 151 + m as u32);
             let shape = if transpose_b { [n, k] } else { [k, n] };
-            let b = bf16_values(shape[0], shape[1], 152 + n as u32);
+            let b = compact_values(encoding, shape[0], shape[1], 152 + n as u32);
             let expected = matmul(&a, &b, false, transpose_b).unwrap();
-            let bits: Vec<u16> = b.data.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            let bits = compact_bits(encoding, &b.data);
             let (m, k, n) = (m as usize, k as usize, n as usize);
-            for values in [dense::Values::F32(&b.data), dense::Values::Bf16(&bits)] {
-                for width in [256, 512].into_iter().filter(|&width| width == 256 || wide) {
+            for width in [256, 512].into_iter().filter(|&width| width == 256 || wide) {
+                let run = |values| {
                     let mut out = vec![0.0_f32; m * n];
                     // SAFETY: AVX2 and FMA are present (`simd_level`), and
                     // AVX-512F where width 512 runs.
@@ -2099,12 +2269,13 @@ fn both_vector_widths_match_the_reference_cpu() {
                             ),
                         }
                     }
-                    assert_close(
-                        &HostTensor::new([m as u64, n as u64], out).unwrap(),
-                        &expected,
-                        &format!("{m}x{k}x{n}, transposed {transpose_b}, width {width}"),
-                    );
-                }
+                    HostTensor::new([m as u64, n as u64], out).unwrap()
+                };
+                let what =
+                    format!("{encoding:?} {m}x{k}x{n}, transposed {transpose_b}, width {width}");
+                let f32s = run(dense::Values::F32(&b.data));
+                assert_close_each(&f32s, &expected, &what);
+                assert_same_bits(&run(encoding.view(&bits)).data, &f32s.data, &what);
             }
         }
     }
@@ -2225,7 +2396,7 @@ fn gated_matmuls_match_the_reference_cpu() {
         .into_iter()
         .flat_map(|(k, n)| {
             [1_u64, 5].into_iter().flat_map(move |m| {
-                ["compact", "f32", "packed"]
+                ["bf16", "f16", "f32", "packed"]
                     .into_iter()
                     .map(move |kind| (k, n, m, kind))
             })
@@ -2248,18 +2419,19 @@ fn gated_matmuls_match_the_reference_cpu() {
                     dense
                 }
                 _ => {
-                    let (gate, up) = if kind == "compact" {
-                        (bf16_values(k, n, 303), bf16_values(k, n, 304))
-                    } else {
-                        (activations(k, n, 303), activations(k, n, 304))
+                    let weight = |seed| match kind {
+                        "bf16" => bf16_values(k, n, seed),
+                        "f16" => f16_values(k, n, seed),
+                        _ => activations(k, n, seed),
                     };
+                    let (gate, up) = (weight(303), weight(304));
                     executor
                         .write_weight_tensor(ids[1].clone(), gate.clone())
                         .unwrap();
                     executor
                         .write_weight_tensor(ids[2].clone(), up.clone())
                         .unwrap();
-                    assert_eq!(executor.is_compact(&ids[1]), kind == "compact");
+                    assert_eq!(executor.is_compact(&ids[1]), kind != "f32");
                     (gate, up)
                 }
             };
@@ -2279,12 +2451,12 @@ fn gated_matmuls_match_the_reference_cpu() {
                 .run(executor.reference(), &invocation)
                 .expect("handled natively")
                 .unwrap();
-            assert_close(
+            assert_close_each(
                 &actual,
                 &expected,
                 &format!("{kind}, {m} row(s), [{k}, {n}]"),
             );
-            if kind == "compact" {
+            if matches!(kind, "bf16" | "f16") {
                 // One pool run for both products: the values of the two
                 // products run apart, then `silu_times`, bit for bit.
                 let product = |weight: &TensorResourceId| {
@@ -2463,6 +2635,12 @@ fn one_thread_per_core_never_exceeds_the_logical_cpus() {
 /// `[512, 128]` is held transposed, the input projections are not.
 #[test]
 fn gated_delta_mixer_reads_compact_weights() {
+    for encoding in ENCODINGS {
+        mixer_reads_compact_weights(encoding);
+    }
+}
+
+fn mixer_reads_compact_weights(encoding: Encoding) {
     use magnetar_core::operator::OperatorAttributeValue as Value;
     use operator_semantics::{gated_delta_mixer, gated_delta_mixer_from_attributes};
     let (key_heads, value_heads, key_dim, value_dim, conv_kernel, hidden) =
@@ -2480,9 +2658,9 @@ fn gated_delta_mixer_reads_compact_weights() {
         attributes.insert(name.to_string(), Value::Integer(value as i64));
     }
     attributes.insert("epsilon".into(), Value::Float(1e-6));
-    // Exact bfloat16 values (an exact power-of-two scale keeps them so).
+    // Exact values of `encoding` (an exact power-of-two scale keeps them so).
     let weight = |rows: u64, cols: u64, seed: u32| {
-        let values = bf16_values(rows, cols, seed);
+        let values = compact_values(encoding, rows, cols, seed);
         let data: Vec<f32> = values.data.iter().map(|value| value * 0.125).collect();
         HostTensor::new([rows, cols], data).unwrap()
     };
@@ -2527,7 +2705,8 @@ fn gated_delta_mixer_reads_compact_weights() {
         }
     }
     for index in [3, 4, 11] {
-        assert!(executor.is_compact(&ids[index]), "input {index} is compact");
+        let held = executor.state.compact(&ids[index]).map(|w| w.encoding);
+        assert_eq!(held, Some(encoding), "input {index}");
     }
     for (gate, order) in [(None, None), (Some("sigmoid"), None), (None, Some("tiled"))] {
         let mut attributes = attributes.clone();
@@ -2575,10 +2754,13 @@ fn gated_delta_mixer_reads_compact_weights() {
                 .unwrap();
             assert_eq!(actual.len(), 3);
             for (output, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-                assert_close(
+                assert_close_each(
                     actual,
                     expected,
-                    &format!("{gate:?} gate, {order:?} order, {tokens} token(s), output {output}"),
+                    &format!(
+                        "{encoding:?}, {gate:?} gate, {order:?} order, {tokens} token(s), \
+                         output {output}"
+                    ),
                 );
             }
             states = [expected[1].clone(), expected[2].clone()];
@@ -3280,7 +3462,7 @@ fn packed_products_at_the_real_exports_shapes_do_not_depend_on_the_thread_count(
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Every way a dense product (bf16 compact and f32 weights, used transposed
+/// Every way a dense product (bfloat16, F16 and f32 weights, used transposed
 /// or not) differs between thread counts: `shapes` are `(m, k, n)`.
 fn dense_thread_failures(shapes: &[(u64, u64, u64)], threads: &[usize]) -> Vec<String> {
     let mut failures = Vec::new();
@@ -3289,10 +3471,13 @@ fn dense_thread_failures(shapes: &[(u64, u64, u64)], threads: &[usize]) -> Vec<S
             let a = activations(m, k, 801 + m as u32);
             let shape = if transpose_b { [n, k] } else { [k, n] };
             let b = bf16_values(shape[0], shape[1], 803 + n as u32);
-            let bits: Vec<u16> = b.data.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            let bits = compact_bits(Encoding::Bf16, &b.data);
+            let halves = f16_values(shape[0], shape[1], 803 + n as u32);
+            let halves = compact_bits(Encoding::F16, &halves.data);
             for (kind, values) in [
                 ("f32", dense::Values::F32(&b.data)),
                 ("bf16", dense::Values::Bf16(&bits)),
+                ("f16", dense::Values::F16(&halves)),
             ] {
                 let run = |threads: usize| {
                     state(false, threads)

@@ -2350,3 +2350,20 @@ fn per_head_split_and_norm_weight_offset_follow_their_attributes() {
     );
     assert_eq!(read("offset"), read("plain"));
 }
+
+/// Every weight is kept as f32, and neither a compact KV store nor an id
+/// that holds nothing is a weight.
+#[test]
+fn the_reference_cpu_reports_four_bytes_a_value() {
+    let executor = ReferenceCpuExecutor::new();
+    let id = TensorResourceId::new("weight");
+    let held = || ProviderExecutionApi::stored_weight_bytes(&executor, &id);
+    assert_eq!(held(), None);
+    let weight = HostTensor::new([3, 5], vec![0.5; 15]).unwrap();
+    executor.write_weight_tensor(id.clone(), weight).unwrap();
+    assert_eq!(held(), Some(3 * 5 * 4));
+    assert!(executor.release_tensor(&id));
+    assert_eq!(held(), None);
+    assert!(executor.write_zeroed_kv_store(&id, &[4, 32], KvStorePrecision::Tq4, 32));
+    assert_eq!(held(), None);
+}

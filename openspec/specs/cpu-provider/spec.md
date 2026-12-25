@@ -752,3 +752,12 @@ The optimized CPU Provider SHALL hold a dense matrix weight of at least 65,536 v
 
 - **WHEN** one value of a weight is neither type's, or is not finite among values only F16 holds
 - **THEN** the weight is stored as f32
+
+### Requirement: CPU Providers Report The Bytes They Hold For A Weight
+
+Each CPU Provider SHALL answer the stored-bytes query for a weight with the size of the values it holds for it in their current form: a packed weight's blocks, a compact weight's 16 bits a value, or four bytes a value of f32. It SHALL answer nothing for an id it does not hold, a compact KV store and an expert table.
+
+#### Scenario: compact weight rewritten as f32
+
+- **WHEN** a weight held in 16 bits a value is written again as f32
+- **THEN** the next query reports four bytes a value

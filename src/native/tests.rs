@@ -526,6 +526,63 @@ fn executor_stores_packed_weights() {
     );
 }
 
+/// Each storage form reports the bytes it holds, worked out here from the
+/// shape and the block layout; reading a compact weight back expands it for
+/// that use only, and a rewrite as f32 is reported at the next call.
+#[test]
+fn every_weight_form_reports_the_bytes_it_holds() {
+    let id = TensorResourceId::new("w");
+    let executor = NativeCpuExecutor::with_settings(true, true, 1);
+    let held = || executor.stored_weight_bytes(&id);
+    assert_eq!(held(), None);
+
+    // [4, 512]: 2,048 values, in blocks of 32, 64 or 256.
+    for format in FORMATS {
+        let blocks = 2048 / format.block_elements();
+        let weight = packed(format, 4, 512, true, 47);
+        executor
+            .write_packed_weight_tensor(id.clone(), weight)
+            .unwrap();
+        assert_eq!(held(), Some(blocks * format.block_bytes()), "{format:?}");
+    }
+    assert!(executor.release_tensor(&id).unwrap());
+    assert_eq!(held(), None);
+
+    for encoding in ENCODINGS {
+        // More rows than columns: held transposed, still once.
+        let weight = compact_values(encoding, 320, 256, 91);
+        executor.write_weight_tensor(id.clone(), weight).unwrap();
+        assert_eq!(held(), Some(320 * 256 * 2), "{encoding:?}");
+        executor.read_tensor(&id).unwrap();
+        assert_eq!(held(), Some(320 * 256 * 2), "{encoding:?}");
+        executor
+            .write_tensor(id.clone(), activations(320, 256, 92))
+            .unwrap();
+        assert_eq!(held(), Some(320 * 256 * 4), "{encoding:?}");
+    }
+    assert!(executor.release_tensor(&id).unwrap());
+    assert_eq!(held(), None);
+
+    let weight = packed(PackedWeightFormat::Q8_0, 4, 64, true, 311);
+    let table = ExpertTable::new(
+        Arc::new(MemoryExperts {
+            bytes: weight.bytes().to_vec(),
+            reads: Mutex::new(Vec::new()),
+            hints: Mutex::new(Vec::new()),
+        }),
+        PackedWeightFormat::Q8_0,
+        2,
+        2,
+        64,
+    )
+    .unwrap();
+    assert_eq!(
+        executor.write_expert_table(id.clone(), table).unwrap(),
+        ExpertTableWrite::Stored
+    );
+    assert_eq!(held(), None);
+}
+
 /// Writing back the `Opaque` value a packed weight reads as keeps it, and
 /// a copy onto a packed weight's identity replaces it for execution too.
 #[test]
@@ -4655,4 +4712,44 @@ fn long_prefill_uses_f32_across_panel_boundaries() {
     let expected = matmul(&activations, &weight.dequantize(), false, false).unwrap();
     let actual = state(true, 1).packed_matmul(&activations, &weight).unwrap();
     assert_close(&actual, &expected, "65 rows, 64-column panels and tail");
+}
+
+/// Whatever form a weight was in, writing it packed or as an expert table
+/// leaves only the new one: a Kernel must not find the old values, nor the
+/// Provider keep their bytes.
+#[test]
+fn a_weight_written_in_another_form_replaces_the_one_before() {
+    let id = TensorResourceId::new("w");
+    let executor = NativeCpuExecutor::with_settings(true, true, 1);
+    let blocks = packed(PackedWeightFormat::Q8_0, 4, 64, true, 311);
+    let write_compact = || {
+        let weight = compact_values(ENCODINGS[0], 320, 256, 91);
+        executor.write_weight_tensor(id.clone(), weight).unwrap();
+        assert!(executor.is_compact(&id));
+    };
+    write_compact();
+    executor
+        .write_packed_weight_tensor(id.clone(), blocks.clone())
+        .unwrap();
+    assert!(!executor.is_compact(&id));
+    assert_eq!(
+        executor.stored_weight_bytes(&id),
+        Some(blocks.bytes().len() as u64)
+    );
+
+    write_compact();
+    let table = ExpertTable::new(
+        Arc::new(MemoryExperts {
+            bytes: blocks.bytes().to_vec(),
+            reads: Mutex::new(Vec::new()),
+            hints: Mutex::new(Vec::new()),
+        }),
+        PackedWeightFormat::Q8_0,
+        2,
+        2,
+        64,
+    )
+    .unwrap();
+    executor.write_expert_table(id.clone(), table).unwrap();
+    assert!(!executor.is_packed(&id));
 }

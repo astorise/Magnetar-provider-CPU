@@ -641,7 +641,7 @@ Then Reference CPU status is included.
 
 ### Requirement: Optimized CPU Provider Runs Packed Q4_0 Weights
 
-The optimized CPU Provider SHALL accept packed `Q4_0` weights, and its matmuls over them SHALL match the Reference CPU over their dequantized values.
+The optimized CPU Provider SHALL accept packed `Q4_0` weights, and its matmuls over them SHALL match the Reference CPU over their dequantized values. A packed weight reaches the Provider only through `PackedWeight::new`, or through an expert table whose reads check the same block scales, so a NaN or infinite scale is refused before dispatch and the Provider does not check scales again.
 
 #### Scenario: Q4_0 matmul
 - **WHEN** a matmul reads a packed `Q4_0` weight with int8 activations

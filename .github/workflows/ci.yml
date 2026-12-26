@@ -29,3 +29,64 @@ jobs:
     uses: astorise/Magnetar/.github/workflows/submodule-ci.yml@main
     with:
       module-path: providers/cpu
+
+  # The shared checks above run the tests at the SIMD level the runner picks
+  # (AVX-512 where it has it). This job pins the level: the whole suite once
+  # on the AVX2 kernels and once on the scalar fallback, so a change that
+  # breaks either one is red here and not only in a runner that happens to
+  # lack AVX-512. The runner must have AVX2, FMA and F16C: a host without
+  # them would silently skip the AVX2 kernels, so the job fails instead.
+  simd:
+    name: simd (${{ matrix.level }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        level: [avx2, scalar]
+    env:
+      CARGO_TERM_COLOR: always
+      MAGNETAR_CPU_SIMD: ${{ matrix.level }}
+    steps:
+      - name: Select the Magnetar revision
+        id: magnetar
+        env:
+          MODULE_BRANCH: ${{ github.head_ref || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref=main
+          if [ "$MODULE_BRANCH" != main ] && git ls-remote --exit-code --heads \
+              https://github.com/astorise/Magnetar.git "refs/heads/$MODULE_BRANCH" > /dev/null 2>&1; then
+            ref="$MODULE_BRANCH"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Testing against Magnetar branch: $ref"
+      - name: Checkout Magnetar
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: astorise/Magnetar
+          ref: ${{ steps.magnetar.outputs.ref }}
+          path: Magnetar
+      - name: Checkout the module under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: Magnetar/providers/cpu
+      - name: Require AVX2, FMA and F16C on the runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          for flag in avx2 fma f16c; do
+            grep -qw "$flag" /proc/cpuinfo || { echo "::error::the runner has no $flag"; exit 1; }
+          done
+          grep -m1 'model name' /proc/cpuinfo
+      - name: Install pinned Rust toolchain
+        working-directory: Magnetar
+        run: rustup show
+      - name: Cache Cargo data
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: Magnetar/providers/cpu
+          key: simd-${{ matrix.level }}
+      - name: Test at the pinned SIMD level
+        working-directory: Magnetar
+        run: cargo test --locked --manifest-path providers/cpu/Cargo.toml

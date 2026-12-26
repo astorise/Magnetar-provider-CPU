@@ -4753,3 +4753,21 @@ fn a_weight_written_in_another_form_replaces_the_one_before() {
     executor.write_expert_table(id.clone(), table).unwrap();
     assert!(!executor.is_packed(&id));
 }
+
+/// Neither a compact KV store nor an id that holds nothing is a weight on the
+/// native path either: the compact store's rows are not counted as weight
+/// bytes, as on the Reference CPU path.
+#[test]
+fn the_native_cpu_reports_no_weight_bytes_for_a_compact_kv_store() {
+    let executor = NativeCpuExecutor::with_settings(true, true, 1);
+    let id = TensorResourceId::new("store");
+    let held = || ProviderExecutionApi::stored_weight_bytes(&executor, &id);
+    assert_eq!(held(), None);
+    assert!(
+        executor
+            .write_zeroed_kv_store(&id, &[4, 32], KvStorePrecision::Tq4, 32)
+            .unwrap()
+    );
+    assert!(executor.inner.actual_allocation_bytes(&id).is_some());
+    assert_eq!(held(), None);
+}

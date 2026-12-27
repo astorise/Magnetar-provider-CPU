@@ -4771,3 +4771,25 @@ fn the_native_cpu_reports_no_weight_bytes_for_a_compact_kv_store() {
     assert!(executor.inner.actual_allocation_bytes(&id).is_some());
     assert_eq!(held(), None);
 }
+
+/// A block whose largest magnitude is exactly 127 has scale 1, so each value
+/// divides to itself: a value that is exactly `k + 0.5` is a tie and must
+/// quantize to the even neighbour, as the format's reference quantizer does.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn quantize_q8k_rounds_ties_to_the_even_neighbour() {
+    let mut block = [0.0_f32; 256];
+    block[0] = 127.0;
+    // Ties: 2.5 -> 2 (even below), 3.5 -> 4 (even above), and the negative pair.
+    block[1] = 2.5;
+    block[2] = 3.5;
+    block[3] = -2.5;
+    block[4] = -3.5;
+    let (values, scales) = quant::quantize_q8k(&block, 256);
+    assert_eq!(scales, vec![1.0]);
+    assert_eq!(values[0], 127);
+    assert_eq!(values[1], 2, "2.5 rounds to the even 2");
+    assert_eq!(values[2], 4, "3.5 rounds to the even 4");
+    assert_eq!(values[3], -2, "-2.5 rounds to the even -2");
+    assert_eq!(values[4], -4, "-3.5 rounds to the even -4");
+}

@@ -1874,6 +1874,8 @@ unsafe fn columns_iq_q8k_row1_avx2<const F: u8>(
 
 /// `rows` (row-major, each `k` long, `k` a multiple of 256) quantized by
 /// blocks of 256 values with one scale each: the values and the scales.
+/// Values round to nearest, ties to even, as the format's reference quantizer
+/// (`quantize_row_q8_K`) does and as `quantize_rows` does.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn quantize_q8k(rows: &[f32], k: usize) -> (Vec<i8>, Vec<f32>) {
     let mut values = vec![0_i8; rows.len()];
@@ -1888,7 +1890,7 @@ pub(crate) fn quantize_q8k(rows: &[f32], k: usize) -> (Vec<i8>, Vec<f32>) {
         let d = amax / 127.0;
         let inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
         for (value, slot) in block.iter().zip(out.iter_mut()) {
-            *slot = (value * inverse).round().clamp(-127.0, 127.0) as i8;
+            *slot = (value * inverse).round_ties_even().clamp(-127.0, 127.0) as i8;
         }
         scales.push(d);
     }

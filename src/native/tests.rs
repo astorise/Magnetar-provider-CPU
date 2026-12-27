@@ -165,6 +165,50 @@ fn activations(rows: u64, cols: u64, seed: u32) -> HostTensor {
     HostTensor::new([rows, cols], data).unwrap()
 }
 
+/// Whether a runner that lacks the SIMD level a test needs may skip it. Under
+/// CI it may not (the kernels would go unseen on a runner that cannot run
+/// them), unless the level was pinned lower on purpose with [`SIMD_ENV`]: the
+/// `simd (scalar)` job runs the suite on the scalar fallback and relies on
+/// the AVX2 job, which fails when the runner has no AVX2, for the kernels.
+fn may_skip_missing_simd_level(pinned: bool, ci: bool) -> bool {
+    pinned || !ci
+}
+
+/// Whether a test that needs `level` must return without running; it panics,
+/// naming the level, where the runner lacks it under CI and nothing pinned it.
+fn lacks_simd_level(level: SimdLevel) -> bool {
+    if simd_level() >= level {
+        return false;
+    }
+    assert!(
+        may_skip_missing_simd_level(
+            std::env::var_os(SIMD_ENV).is_some(),
+            std::env::var_os("CI").is_some()
+        ),
+        "{level:?} kernels untested on a CI runner: SIMD level {:?}",
+        simd_level()
+    );
+    eprintln!("SKIP {level:?}: requires the {level:?} SIMD level");
+    true
+}
+
+/// A CI runner that lacks a level fails the tests that need it, a level pinned
+/// lower on purpose (the scalar job) and a developer machine skip them.
+#[test]
+fn a_missing_simd_level_fails_under_ci_unless_it_was_pinned() {
+    assert!(!may_skip_missing_simd_level(false, true));
+    assert!(may_skip_missing_simd_level(true, true));
+    assert!(may_skip_missing_simd_level(false, false));
+    assert!(may_skip_missing_simd_level(true, false));
+}
+
+/// Prints the SIMD level this runner detects: `cargo test -- --nocapture`
+/// shows which kernels the tests below ran.
+#[test]
+fn print_the_detected_simd_level() {
+    println!("detected SIMD level: {:?}", simd_level());
+}
+
 /// The activations as int8 activations see them.
 fn int8_rounded(a: &HostTensor) -> HostTensor {
     let quantized = quant::quantize_rows(&a.data);
@@ -305,6 +349,29 @@ fn q4_zp_negative_scales_match_the_reference_cpu() {
                 &format!("Q4Zp negative scales, int8 {int8}, m {m}"),
             );
         }
+    }
+}
+
+/// `Q4Zp` blocks whose `f16` scale is NaN or infinite are refused by the
+/// constructor every packed weight goes through, whatever the block's other
+/// bytes hold: `packed()` only ever draws positive finite scales.
+#[test]
+fn q4_zp_non_finite_scales_are_refused() {
+    let (k, n) = (256_u64, 9_u64);
+    for (name, bits) in [
+        ("NaN", 0x7E00_u16),
+        ("+infinity", 0x7C00),
+        ("-infinity", 0xFC00),
+    ] {
+        let mut bytes = packed(PackedWeightFormat::Q4Zp, n, k, true, 63)
+            .bytes()
+            .to_vec();
+        for block in bytes.as_chunks_mut::<20>().0 {
+            // The `f16` scale is the block's first two bytes, little endian.
+            block[..2].copy_from_slice(&bits.to_le_bytes());
+        }
+        let error = PackedWeight::new(PackedWeightFormat::Q4Zp, n, k, true, bytes).expect_err(name);
+        assert!(error.contains("NaN or infinite scale"), "{name}: {error}");
     }
 }
 
@@ -524,6 +591,22 @@ fn executor_stores_packed_weights() {
         declining.write_packed_weight_tensor(id, weight).unwrap(),
         PackedWeightWrite::Declined
     );
+}
+
+/// A weight with values that are not exact in either compact format is held
+/// as f32 (4 bytes a value) when written as a weight, not kept compact with
+/// rounded values; reading it back does not change that.
+#[test]
+fn an_inexact_weight_is_held_as_f32() {
+    let id = TensorResourceId::new("inexact");
+    let executor = NativeCpuExecutor::with_settings(true, true, 1);
+    // [320, 256]: above the compact minimum, and every value (k / 1000 - 1)
+    // is inexact in bfloat16 and in F16.
+    let weight = activations(320, 256, 93);
+    executor.write_weight_tensor(id.clone(), weight).unwrap();
+    assert_eq!(executor.stored_weight_bytes(&id), Some(320 * 256 * 4));
+    executor.read_tensor(&id).unwrap();
+    assert_eq!(executor.stored_weight_bytes(&id), Some(320 * 256 * 4));
 }
 
 /// Each storage form reports the bytes it holds, worked out here from the
@@ -958,7 +1041,7 @@ fn invocation_reading(kernel: &str, inputs: &[&TensorResourceId]) -> KernelInvoc
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn q3k_scales_unpack_like_the_runtime() {
-    if simd_level() < SimdLevel::Avx2 {
+    if lacks_simd_level(SimdLevel::Avx2) {
         return;
     }
     let mut block = [0u8; 110];
@@ -4274,7 +4357,7 @@ fn expert_tables_follow_the_packed_weights_setting_and_release() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn q2_0_avx2_kernel_matches_the_generic_kernel_and_the_dequantized_product() {
-    if simd_level() < SimdLevel::Avx2 {
+    if lacks_simd_level(SimdLevel::Avx2) {
         return;
     }
     for (m, rows, k, first) in [
@@ -4331,7 +4414,7 @@ fn strata_techniques_keep_the_kernels_values() {
     use quant::techniques::{
         IQ_Q8K, PREFETCH, Q2_0_UNSIGNED, REGISTERS, REGISTERS_EXACT, SCALAR_GRID,
     };
-    if simd_level() < SimdLevel::Avx2 {
+    if lacks_simd_level(SimdLevel::Avx2) {
         return;
     }
     for (format, rows, k) in [
@@ -4442,7 +4525,7 @@ fn strata_techniques_keep_the_kernels_values() {
 fn s1_expert_matrix_costs() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
-    if simd_level() < SimdLevel::Avx2 {
+    if lacks_simd_level(SimdLevel::Avx2) {
         return;
     }
     fn text(path: &str) -> String {

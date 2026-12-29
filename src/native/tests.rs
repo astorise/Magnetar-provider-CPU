@@ -165,47 +165,66 @@ fn activations(rows: u64, cols: u64, seed: u32) -> HostTensor {
     HostTensor::new([rows, cols], data).unwrap()
 }
 
-/// Whether a runner that lacks the SIMD level a test needs may skip it. Under
-/// CI it may not (the kernels would go unseen on a runner that cannot run
-/// them), unless the level was pinned lower on purpose with [`SIMD_ENV`]: the
-/// `simd (scalar)` job runs the suite on the scalar fallback and relies on
-/// the AVX2 job, which fails when the runner has no AVX2, for the kernels.
-fn may_skip_missing_simd_level(pinned: bool, ci: bool) -> bool {
-    pinned || !ci
+/// Set to `1` to make a test that needs a SIMD level it cannot get fail, even
+/// on a developer machine, instead of skipping it. Read by the helpers below.
+pub const REQUIRE_SIMD_ENV: &str = "MAGNETAR_REQUIRE_SIMD";
+
+/// Whether a runner that lacks the SIMD level a test needs may skip it. It may
+/// not when `required` (`MAGNETAR_REQUIRE_SIMD=1`), and under CI it may not
+/// (the kernels would go unseen on a runner that cannot run them), unless the
+/// level was pinned lower on purpose with [`SIMD_ENV`]: the `simd (scalar)` job
+/// runs the suite on the scalar fallback and relies on the AVX2 job, which
+/// fails when the runner has no AVX2, for the kernels.
+fn may_skip_missing_simd_level(pinned: bool, ci: bool, required: bool) -> bool {
+    !required && (pinned || !ci)
+}
+
+/// Prints the SIMD level this process runs once, so every test log names the
+/// kernels it ran (`cargo test -- --nocapture` shows it).
+fn announce_simd_level() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("detected SIMD level: {:?}", simd_level()));
 }
 
 /// Whether a test that needs `level` must return without running; it panics,
-/// naming the level, where the runner lacks it under CI and nothing pinned it.
+/// naming the level, where the runner lacks it and the run may not skip it.
 fn lacks_simd_level(level: SimdLevel) -> bool {
+    announce_simd_level();
     if simd_level() >= level {
         return false;
     }
     assert!(
         may_skip_missing_simd_level(
             std::env::var_os(SIMD_ENV).is_some(),
-            std::env::var_os("CI").is_some()
+            std::env::var_os("CI").is_some(),
+            std::env::var(REQUIRE_SIMD_ENV).as_deref() == Ok("1")
         ),
-        "{level:?} kernels untested on a CI runner: SIMD level {:?}",
+        "{level:?} kernels untested (CI or {REQUIRE_SIMD_ENV}=1): SIMD level {:?}",
         simd_level()
     );
     eprintln!("SKIP {level:?}: requires the {level:?} SIMD level");
     true
 }
 
-/// A CI runner that lacks a level fails the tests that need it, a level pinned
-/// lower on purpose (the scalar job) and a developer machine skip them.
+/// A runner that lacks a level fails the tests that need it under CI or when
+/// `MAGNETAR_REQUIRE_SIMD=1`; a level pinned lower on purpose (the scalar job)
+/// and a developer machine skip them.
 #[test]
-fn a_missing_simd_level_fails_under_ci_unless_it_was_pinned() {
-    assert!(!may_skip_missing_simd_level(false, true));
-    assert!(may_skip_missing_simd_level(true, true));
-    assert!(may_skip_missing_simd_level(false, false));
-    assert!(may_skip_missing_simd_level(true, false));
+fn a_missing_simd_level_fails_when_required_or_under_ci() {
+    assert!(!may_skip_missing_simd_level(false, true, false));
+    assert!(may_skip_missing_simd_level(true, true, false));
+    assert!(may_skip_missing_simd_level(false, false, false));
+    assert!(may_skip_missing_simd_level(true, false, false));
+    assert!(!may_skip_missing_simd_level(false, false, true));
+    assert!(!may_skip_missing_simd_level(true, false, true));
+    assert!(!may_skip_missing_simd_level(false, true, true));
 }
 
 /// Prints the SIMD level this runner detects: `cargo test -- --nocapture`
 /// shows which kernels the tests below ran.
 #[test]
 fn print_the_detected_simd_level() {
+    announce_simd_level();
     println!("detected SIMD level: {:?}", simd_level());
 }
 
@@ -238,6 +257,7 @@ fn assert_close(actual: &HostTensor, expected: &HostTensor, what: &str) {
 }
 
 fn state(int8: bool, threads: usize) -> NativeState {
+    announce_simd_level();
     NativeState {
         packed: Mutex::new(BTreeMap::new()),
         experts: Mutex::new(BTreeMap::new()),
@@ -280,8 +300,12 @@ fn native_controls_in_fresh_processes() {
             // workflow runs `cargo test` there: a runner without AVX2 must fail,
             // not skip the paired kernels unseen.
             assert!(
-                std::env::var_os("CI").is_none(),
-                "AVX2 kernels untested on a CI runner: SIMD level {:?}",
+                may_skip_missing_simd_level(
+                    false,
+                    std::env::var_os("CI").is_some(),
+                    std::env::var(REQUIRE_SIMD_ENV).as_deref() == Ok("1")
+                ),
+                "AVX2 kernels untested (CI or {REQUIRE_SIMD_ENV}=1): SIMD level {:?}",
                 simd_level()
             );
             eprintln!("SKIP AVX2: requires x86_64 AVX2, FMA and F16C");

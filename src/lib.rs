@@ -113,9 +113,10 @@ use magnetar_core::{
     device::DeviceMetadata, device::DeviceType,
 };
 use magnetar_core::{
-    operator::ACTIVATION_RELU_SQUARED_FEATURE, operator::ATTENTION_LATENT_KV_FEATURE,
-    operator::ATTENTION_SCALE_FEATURE, operator::ATTENTION_TOKEN_SELECTION_FEATURE,
-    operator::ATTENTION_TURBOQUANT_KV_FEATURE, operator::ATTENTION_VALUE_HEAD_DIMENSION_FEATURE,
+    operator::ACTIVATION_RELU_SQUARED_FEATURE, operator::ATTENTION_BY_ROW_LEADING_INPUTS,
+    operator::ATTENTION_LATENT_KV_FEATURE, operator::ATTENTION_SCALE_FEATURE,
+    operator::ATTENTION_TOKEN_SELECTION_FEATURE, operator::ATTENTION_TURBOQUANT_KV_FEATURE,
+    operator::ATTENTION_VALUE_HEAD_DIMENSION_FEATURE,
     operator::ATTENTION_VALUE_HEAD_STRIDE_FEATURE, operator::CONCAT_HEADS_FEATURE,
     operator::ConcatAxis, operator::EMBEDDING_SCALE_FEATURE,
     operator::GATED_DELTA_SIGMOID_GATE_FEATURE, operator::GATED_DELTA_TILED_VALUE_HEADS_FEATURE,
@@ -144,8 +145,8 @@ use magnetar_kernel::{
     kernel::KernelResultStatus, kernel::KernelWorkspaceRequirements,
 };
 use magnetar_provider_api::operator_semantics::{
-    self, MoeExpertActivation, MoeExpertOptions, MoeRouting, batched_matmul, moe_local_experts,
-    row_scale, sigmoid, value_heads,
+    self, AttentionByRow, MoeExpertActivation, MoeExpertOptions, MoeRouting, batched_matmul,
+    moe_local_experts, row_positions, row_scale, sigmoid, value_heads,
 };
 use magnetar_provider_api::{
     ExecutionPlanId, HostTensor, KvStorePrecision, ReferenceCpuError, ReferenceCpuErrorCode,
@@ -165,7 +166,7 @@ use magnetar_provider_api::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -654,6 +655,33 @@ pub fn rope_scaled(
     frequencies: RopeFrequencies<'_>,
     partial_rotary_factor: Option<f32>,
 ) -> Result<HostTensor, ReferenceCpuError> {
+    rope_at(
+        input,
+        base,
+        scale,
+        dimension,
+        |row| position_offset as usize + row,
+        head_count,
+        pairing,
+        frequencies,
+        partial_rotary_factor,
+    )
+}
+
+/// [`rope_scaled`] whose row `row` stands at `position_of(row)`: the rows of
+/// one sequence, or one row of as many sequences (`rope-by-row`).
+#[allow(clippy::too_many_arguments)]
+fn rope_at(
+    input: &HostTensor,
+    base: f32,
+    scale: f32,
+    dimension: u64,
+    position_of: impl Fn(usize) -> usize,
+    head_count: u64,
+    pairing: RopePairing,
+    frequencies: RopeFrequencies<'_>,
+    partial_rotary_factor: Option<f32>,
+) -> Result<HostTensor, ReferenceCpuError> {
     if partial_rotary_factor
         .is_some_and(|factor| !(factor.is_finite() && factor > 0.0 && factor <= 1.0))
     {
@@ -705,7 +733,7 @@ pub fn rope_scaled(
     // computed once per row for every head.
     let mut rotations = Vec::with_capacity(table.len());
     for row in 0..rows as usize {
-        let position = ((position_offset as usize + row) as f32) * scale;
+        let position = (position_of(row) as f32) * scale;
         let row_start = row * cols as usize;
         rotations.clear();
         rotations.extend(table.iter().map(|&frequency| {
@@ -1499,6 +1527,22 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
             ROPE_YARN_FREQUENCY_SCALING_FEATURE,
         ],
     );
+    // The decode step of several sessions in one pass
+    // (`decode-sessions-in-one-pass`). A row has the bits of its session's
+    // own `rope` or `attention` step.
+    let rope_by_row = with_features(
+        "rope-by-row",
+        OperatorFamily::PositionEncoding,
+        &[
+            ROPE_BANDED_FREQUENCY_SCALING_FEATURE,
+            ROPE_PARTIAL_ROTARY_FEATURE,
+            ROPE_YARN_FREQUENCY_SCALING_FEATURE,
+        ],
+    );
+    let mut attention_by_row =
+        baseline_advertisement("attention-by-row", OperatorFamily::Attention);
+    attention_by_row.workspace = attention.workspace.clone();
+    attention_by_row.browser_compatible = false;
     let concat = with_features("concat", OperatorFamily::Tensor, &[CONCAT_HEADS_FEATURE]);
 
     // No `gated-matmul`: the Runtime fuses into it only for a Provider
@@ -1516,7 +1560,9 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         embedding,
         rmsnorm,
         rope,
+        rope_by_row,
         attention,
+        attention_by_row,
         baseline_advertisement("encoder-attention", OperatorFamily::Attention),
         baseline_advertisement("differential-attention", OperatorFamily::Attention),
         baseline_advertisement(
@@ -1684,6 +1730,30 @@ impl StoredTensor {
             Self::Host(tensor) => Some(tensor.clone()),
             Self::Compact(store) => store.read_back(),
         }
+    }
+}
+
+/// An `attention-by-row` whose K and V rows are in their stores.
+struct RowsWritten<'a> {
+    config: AttentionByRow,
+    q: HostTensor,
+    /// The rows each session held before this one.
+    held: Vec<u64>,
+    /// The K then the V store of each row.
+    stores: &'a [magnetar_kernel::kernel::KernelResource],
+    storage: MutexGuard<'a, BTreeMap<TensorResourceId, StoredTensor>>,
+}
+
+impl RowsWritten<'_> {
+    /// The K and V values row `row` attends to: its session's rows, the one
+    /// just written last.
+    fn history(&self, row: usize) -> [&[f32]; 2] {
+        let len = ((self.held[row] + 1) * self.config.kv_width()) as usize;
+        [0, 1].map(|store| {
+            let id = &self.stores[2 * row + store].resource.id;
+            let tensor = self.storage.get(id).and_then(StoredTensor::host);
+            &tensor.expect("checked before the rows were written").data[..len]
+        })
     }
 }
 
@@ -2638,17 +2708,6 @@ impl ReferenceCpuExecutor {
         Ok(&resource.resource)
     }
 
-    /// Calls `run` with input `index` of `invocation`, borrowed where it
-    /// is stored (no copy), or materialized when it is a packed weight.
-    fn with_input<R>(
-        &self,
-        invocation: &KernelInvocation,
-        index: usize,
-        run: impl FnOnce(&HostTensor) -> Result<R, KernelError>,
-    ) -> Result<R, KernelError> {
-        self.with_inputs(invocation, &[index], |inputs| run(inputs[0]))
-    }
-
     /// Calls `run` with the `indices` inputs of `invocation`, each borrowed
     /// where it is stored or materialized when it is a packed weight: the
     /// values [`Self::input_tensor`] reads, without copying stored ones.
@@ -2816,6 +2875,123 @@ impl ReferenceCpuExecutor {
             }
         }
         Ok(output.resource.clone())
+    }
+
+    /// The first half of `attention-by-row`: checks the whole invocation,
+    /// then writes each row of K and V after the rows its session holds. The
+    /// stores stay locked for the attention over them.
+    fn write_rows_by_row<'a>(
+        &'a self,
+        invocation: &'a KernelInvocation,
+    ) -> Result<RowsWritten<'a>, KernelError> {
+        let failed = |reason: String| KernelError::KernelExecutionFailed { reason };
+        let shapes: Vec<&[u64]> = invocation
+            .inputs
+            .iter()
+            .map(|input| &input.resource.descriptor.shape.dimensions[..])
+            .collect();
+        let config =
+            AttentionByRow::new(&invocation.attributes, &shapes).map_err(KernelError::from)?;
+        let (leading, stores) = invocation.inputs.split_at(ATTENTION_BY_ROW_LEADING_INPUTS);
+        let output = invocation
+            .outputs
+            .first()
+            .ok_or_else(|| failed("missing output at index 0".into()))?;
+        let mut ids = BTreeSet::new();
+        if !stores.iter().all(|store| ids.insert(&store.resource.id)) {
+            return Err(failed("two rows of attention-by-row share a store".into()));
+        }
+        if leading
+            .iter()
+            .map(|input| &input.resource.id)
+            .chain([&output.resource.id])
+            .any(|id| ids.contains(id))
+        {
+            return Err(failed(
+                "attention-by-row stores must be distinct from its other operands".into(),
+            ));
+        }
+        let operand = |index: usize| {
+            let tensor = self.input_tensor(invocation, index)?;
+            if tensor.shape != shapes[index] {
+                return Err(failed(format!(
+                    "'{}' holds {:?} where {:?} is declared",
+                    leading[index].resource.id, tensor.shape, shapes[index]
+                )));
+            }
+            Ok(tensor)
+        };
+        let (q, k, v) = (operand(0)?, operand(1)?, operand(2)?);
+        let held = row_positions(&operand(3)?, config.rows).map_err(KernelError::from)?;
+
+        let mut storage = self.storage.lock().unwrap();
+        {
+            // A block-codec store holds rounded rows, which only `kv-write`
+            // rounds.
+            let rounded = self.rounded_stores.lock().unwrap();
+            for (index, store) in stores.iter().enumerate() {
+                let (id, shape) = (&store.resource.id, shapes[leading.len() + index]);
+                config
+                    .check_room(index / 2, held[index / 2], shape[0])
+                    .map_err(KernelError::from)?;
+                let plain = !rounded.contains_key(id)
+                    && storage
+                        .get(id)
+                        .and_then(StoredTensor::host)
+                        .is_some_and(|tensor| tensor.shape == shape);
+                if !plain {
+                    return Err(failed(format!(
+                        "'{id}' is not an f32 KV store of the shape given"
+                    )));
+                }
+            }
+        }
+        let width = config.kv_width() as usize;
+        for (index, store) in stores.iter().enumerate() {
+            let (row, rows) = (index / 2, if index % 2 == 0 { &k } else { &v });
+            let Some(StoredTensor::Host(tensor)) = storage.get_mut(&store.resource.id) else {
+                unreachable!("checked above, under the same lock");
+            };
+            tensor.data[held[row] as usize * width..][..width]
+                .copy_from_slice(&rows.data[row * width..][..width]);
+        }
+        Ok(RowsWritten {
+            config,
+            q,
+            held,
+            stores,
+            storage,
+        })
+    }
+
+    /// `attention-by-row`: each row of Q attends to its own session's rows as
+    /// a lone `attention` does.
+    fn attention_by_row(&self, invocation: &KernelInvocation) -> Result<HostTensor, KernelError> {
+        let written = self.write_rows_by_row(invocation)?;
+        let config = written.config;
+        let q_width = written.q.data.len() / written.held.len();
+        let mut output = Vec::with_capacity(written.q.data.len());
+        for (row, query) in written.q.data.chunks_exact(q_width).enumerate() {
+            let query = HostTensor::new([1, q_width as u64], query.to_vec())?;
+            let rows = written.held[row] + 1;
+            let [k, v] = written.history(row);
+            let k = HostTensor::new([rows, config.kv_width()], k.to_vec())?;
+            let v = HostTensor::new([rows, config.kv_width()], v.to_vec())?;
+            let attended = attention_scaled(
+                &query,
+                &k,
+                &v,
+                config.head_count,
+                config.head_dimension,
+                Some(config.kv_head_count),
+                config.window_size,
+                true,
+                config.scale,
+            )
+            .map_err(KernelError::from)?;
+            output.extend(attended.data);
+        }
+        HostTensor::new(written.q.shape, output).map_err(KernelError::from)
     }
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
@@ -3204,7 +3380,7 @@ impl ReferenceCpuExecutor {
                     }
                 })?
             }
-            "rope" => {
+            "rope" | "rope-by-row" => {
                 let base = Self::attribute_float(&invocation.attributes, "base", 10000.0);
                 let scale = Self::attribute_float(&invocation.attributes, "scale", 1.0);
                 let dimension = Self::attribute_integer(&invocation.attributes, "dimension")
@@ -3283,14 +3459,27 @@ impl ReferenceCpuExecutor {
                 };
                 let partial_rotary_factor =
                     Self::attribute_float_opt(&invocation.attributes, "partial_rotary_factor");
-                // The input read where it is stored.
-                self.with_input(invocation, 0, |input| {
-                    rope_scaled(
+                // The input, and each row's position for `rope-by-row`, read
+                // where they are stored.
+                let indices: &[usize] = if name == "rope-by-row" { &[0, 1] } else { &[0] };
+                self.with_inputs(invocation, indices, |inputs| {
+                    let input = inputs[0];
+                    let positions = match inputs.get(1) {
+                        Some(positions) => {
+                            let (rows, _) = input.rows_cols().map_err(KernelError::from)?;
+                            Some(row_positions(positions, rows).map_err(KernelError::from)?)
+                        }
+                        None => None,
+                    };
+                    rope_at(
                         input,
                         base,
                         scale,
                         dimension,
-                        position_offset,
+                        |row| match &positions {
+                            Some(positions) => positions[row] as usize,
+                            None => position_offset as usize + row,
+                        },
                         head_count,
                         pairing,
                         frequencies,
@@ -3298,6 +3487,14 @@ impl ReferenceCpuExecutor {
                     )
                     .map_err(KernelError::from)
                 })?
+            }
+            "attention-by-row" => {
+                if cfg!(target_arch = "wasm32") {
+                    return Err(KernelError::KernelBrowserFeatureUnsupported {
+                        feature: "reference-cpu-attention-workspace".into(),
+                    });
+                }
+                self.attention_by_row(invocation)?
             }
             // Each of `head_count` (default 1) blocks of the last dimension
             // splits in half (`split-per-head`, `support-qwen38-flash-next`).
@@ -4285,10 +4482,17 @@ impl Provider for ReferenceCpuProvider {
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
         let mut advertisements = reference_cpu_kernel_advertisements();
         if !self.features.attention {
-            advertisements.retain(|advertisement| advertisement.id.name != "attention");
+            advertisements.retain(|advertisement| {
+                !matches!(
+                    advertisement.id.name.as_str(),
+                    "attention" | "attention-by-row"
+                )
+            });
         }
         if !self.features.rope {
-            advertisements.retain(|advertisement| advertisement.id.name != "rope");
+            advertisements.retain(|advertisement| {
+                !matches!(advertisement.id.name.as_str(), "rope" | "rope-by-row")
+            });
         }
         advertisements
     }

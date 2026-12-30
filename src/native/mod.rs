@@ -1110,24 +1110,18 @@ impl NativeState {
                     .unwrap_or(0)
                     .min(upper);
                 let query_row = &q[query * q_width + head * dim..][..dim];
-                weights.clear();
-                weights.extend((lower..upper).map(|key| {
-                    dot(query_row, &k[(key - first) * kv_width + kv_offset..][..dim]) * scale
-                }));
-                let max = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0_f32;
-                for weight in &mut weights {
-                    *weight = (*weight - max).exp();
-                    sum += *weight;
-                }
-                row.iter_mut().for_each(|value| *value = 0.0);
-                for (key, &weight) in (lower..upper).zip(&weights) {
-                    let value = &v[(key - first) * kv_width + kv_offset..][..dim];
-                    let weight = weight / sum;
-                    for (out, &x) in row.iter_mut().zip(value) {
-                        *out += weight * x;
-                    }
-                }
+                let keys = (lower - first) * kv_width..(upper - first) * kv_width;
+                let (k, v) = (&k[keys.clone()], &v[keys]);
+                attend(
+                    query_row,
+                    k,
+                    v,
+                    kv_width,
+                    kv_offset,
+                    scale,
+                    &mut weights,
+                    &mut row,
+                );
                 for (d, &value) in row.iter().enumerate() {
                     // SAFETY: element (query, head * dim + d) belongs to
                     // this pair only.
@@ -1137,6 +1131,68 @@ impl NativeState {
         });
         drop(storage);
         Some(HostTensor::new([seq_len as u64, q_width as u64], out).map_err(KernelError::from))
+    }
+
+    /// `attention-by-row`: each row is its session's own decode step, one
+    /// query over the rows held and the one just written, computed as
+    /// [`Self::attention`] computes it. The pool shares out every row's
+    /// heads together.
+    fn attention_by_row(
+        &self,
+        executor: &ReferenceCpuExecutor,
+        invocation: &KernelInvocation,
+    ) -> Result<HostTensor, KernelError> {
+        let written = executor.write_rows_by_row(invocation)?;
+        let config = written.config;
+        let rows = written.held.len();
+        let (heads, dim) = (config.head_count as usize, config.head_dimension as usize);
+        let (q_width, kv_width) = (heads * dim, config.kv_width() as usize);
+        let group = (config.head_count / config.kv_head_count) as usize;
+        let scale = config.scale.unwrap_or(1.0 / (dim as f32).sqrt());
+        let history: Vec<[&[f32]; 2]> = (0..rows).map(|row| written.history(row)).collect();
+        // A sliding window reads the last rows only.
+        let keys: Vec<[&[f32]; 2]> = history
+            .iter()
+            .zip(&written.held)
+            .map(|(history, &held)| {
+                let lower = config
+                    .window_size
+                    .map_or(0, |window| held.saturating_sub(window - 1));
+                history.map(|values| &values[lower as usize * kv_width..])
+            })
+            .collect();
+        let q = &written.q.data[..];
+        let mut out = vec![0.0_f32; rows * q_width];
+        let pool = self.pool_for(rows);
+        let pairs = rows * heads;
+        let chunk = pairs.div_ceil(pool.threads() * 4).max(1);
+        let shared = SharedOut(out.as_mut_ptr());
+        let shared = &shared;
+        pool.run(pairs.div_ceil(chunk), &|task| {
+            let mut weights = Vec::new();
+            let mut attended = vec![0.0_f32; dim];
+            for pair in task * chunk..((task + 1) * chunk).min(pairs) {
+                let (row, head) = (pair / heads, pair % heads);
+                let at = row * q_width + head * dim;
+                let [k, v] = keys[row];
+                attend(
+                    &q[at..][..dim],
+                    k,
+                    v,
+                    kv_width,
+                    (head / group) * dim,
+                    scale,
+                    &mut weights,
+                    &mut attended,
+                );
+                for (d, &value) in attended.iter().enumerate() {
+                    // SAFETY: element (row, head * dim + d) belongs to this
+                    // pair only.
+                    unsafe { *shared.0.add(at + d) = value };
+                }
+            }
+        });
+        HostTensor::new(written.q.shape.clone(), out).map_err(KernelError::from)
     }
 
     fn embedding(
@@ -1167,6 +1223,41 @@ impl NativeState {
             }
         }
         HostTensor::new([ids.data.len() as u64, dim as u64], out).map_err(KernelError::from)
+    }
+}
+
+/// One query head over the keys it reads: `k` and `v` hold those rows,
+/// `kv_width` values each, the head's starting at `kv_offset`. `weights` is
+/// scratch, and `out` takes the head's `query.len()` values.
+#[allow(clippy::too_many_arguments)]
+fn attend(
+    query: &[f32],
+    k: &[f32],
+    v: &[f32],
+    kv_width: usize,
+    kv_offset: usize,
+    scale: f32,
+    weights: &mut Vec<f32>,
+    out: &mut [f32],
+) {
+    let dim = query.len();
+    weights.clear();
+    weights.extend(
+        k.chunks_exact(kv_width)
+            .map(|key| dot(query, &key[kv_offset..][..dim]) * scale),
+    );
+    let max = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0_f32;
+    for weight in weights.iter_mut() {
+        *weight = (*weight - max).exp();
+        sum += *weight;
+    }
+    out.iter_mut().for_each(|value| *value = 0.0);
+    for (value, &weight) in v.chunks_exact(kv_width).zip(weights.iter()) {
+        let weight = weight / sum;
+        for (out, &x) in out.iter_mut().zip(&value[kv_offset..][..dim]) {
+            *out += weight * x;
+        }
     }
 }
 
@@ -1970,6 +2061,9 @@ impl PackedWeights for NativeState {
                 Some(gate.and_then(|gate| up.and_then(|up| silu_times(gate, &up))))
             }
             "attention" => self.attention(executor, invocation),
+            "attention-by-row" if !cfg!(target_arch = "wasm32") => {
+                Some(self.attention_by_row(executor, invocation))
+            }
             "moe-experts" => self.moe_experts(executor, invocation),
             "embedding" => {
                 let id = &invocation.inputs.first()?.resource.id;
@@ -2930,6 +3024,9 @@ impl Provider for NativeCpuProvider {
         Some(self.executor.clone())
     }
 }
+
+#[cfg(test)]
+mod by_row_tests;
 
 #[cfg(test)]
 mod kv_store_tests;

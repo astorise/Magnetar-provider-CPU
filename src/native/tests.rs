@@ -242,7 +242,7 @@ fn int8_rounded(a: &HostTensor) -> HostTensor {
     HostTensor::new(a.shape.clone(), data).unwrap()
 }
 
-fn assert_close(actual: &HostTensor, expected: &HostTensor, what: &str) {
+pub(super) fn assert_close(actual: &HostTensor, expected: &HostTensor, what: &str) {
     assert_eq!(actual.shape, expected.shape, "{what}");
     let scale = expected
         .data

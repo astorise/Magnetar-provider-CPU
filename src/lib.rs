@@ -1528,8 +1528,10 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         ],
     );
     // The decode step of several sessions in one pass
-    // (`decode-sessions-in-one-pass`). A row has the bits of its session's
-    // own `rope` or `attention` step.
+    // (`decode-sessions-in-one-pass`). A row of either operator has the bits
+    // of its session's own `rope` or `attention` step. A whole pass need not:
+    // the vector kernels may round a dense product of several rows and one of
+    // a single row differently.
     let rope_by_row = with_features(
         "rope-by-row",
         OperatorFamily::PositionEncoding,

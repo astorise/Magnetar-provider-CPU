@@ -66,6 +66,19 @@ fn prefetches<T>(elements: usize, output_major: bool) -> bool {
         && SOFTWARE_PREFETCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The rows of activations one pass over an input-major weight serves: whole
+/// tiles of six.
+#[cfg(target_arch = "x86_64")]
+const ROWS: usize = 48;
+
+/// The outputs, whole tiles of them, whose weights (`k` values of `T` each)
+/// take about 128 KiB: a product of several rows of activations reads them
+/// from the second-level cache once its first tile has.
+#[cfg(target_arch = "x86_64")]
+fn output_block<T>(k: usize) -> usize {
+    ((128 << 10) / (k * std::mem::size_of::<T>()) / 4 * 4).max(4)
+}
+
 /// Asks for the cache line holding `values[index]` ahead of its use: a
 /// hint, which reads nothing (an index past the end is harmless).
 #[inline(always)]
@@ -402,24 +415,32 @@ pub(in crate::native) mod avx2 {
                         }
                     }
                 }
-                let mut r0 = 0;
-                while r0 < m {
-                    let rows = (m - r0).min(6);
-                    let mut c = 0;
-                    while c < count {
-                        let row = (first + c) * k;
-                        // SAFETY: as for this function.
-                        unsafe {
-                            if c + 2 <= count {
-                                tiles::<2>(rows, a, k, r0, weight, row, whole, out, count, c);
-                                c += 2;
-                            } else {
-                                tiles::<1>(rows, a, k, r0, weight, row, whole, out, count, c);
-                                c += 1;
+                // A block of outputs at a time, for every row of `a`: only its
+                // first tile of rows reads its weights from memory.
+                let block = super::output_block::<$element>(k);
+                let mut start = 0;
+                while start < count {
+                    let end = (start + block).min(count);
+                    let mut r0 = 0;
+                    while r0 < m {
+                        let rows = (m - r0).min(6);
+                        let mut c = start;
+                        while c < end {
+                            let row = (first + c) * k;
+                            // SAFETY: as for this function.
+                            unsafe {
+                                if c + 2 <= end {
+                                    tiles::<2>(rows, a, k, r0, weight, row, whole, out, count, c);
+                                    c += 2;
+                                } else {
+                                    tiles::<1>(rows, a, k, r0, weight, row, whole, out, count, c);
+                                    c += 1;
+                                }
                             }
                         }
+                        r0 += rows;
                     }
-                    r0 += rows;
+                    start = end;
                 }
             }
 
@@ -510,69 +531,61 @@ pub(in crate::native) mod avx2 {
                             }
                         }
                     }
-                    let mut r0 = 0;
-                    while r0 < m {
-                        let tile_rows = (m - r0).min(6);
-                        // Blocks of 8 weight rows: a tile reads each row of
-                        // its block at a stride of a whole weight row, so a
-                        // block bounds the pages and streams one tile touches
-                        // (unblocked, a wide weight read one page per load).
-                        // Eight streams, as a one-row step reads, were the
-                        // fastest from memory: 0.36 ms for a 5-row gate
-                        // projection against 0.45 ms with 32.
+                    // Blocks of 8 weight rows: a tile reads each row of its
+                    // block at a stride of a whole weight row, so a block
+                    // bounds the pages and streams one tile touches
+                    // (unblocked, a wide weight read one page per load).
+                    // Eight streams, as a one-row step reads, were the
+                    // fastest from memory: 0.36 ms for a 5-row gate
+                    // projection against 0.45 ms with 32.
+                    // Within a block, each tile's columns serve every row of
+                    // `a` in turn: only the first tile of rows reads them
+                    // from memory. `ROWS` rows at most, whose part of the
+                    // output stays in the first-level cache.
+                    let mut top = 0;
+                    while top < m {
+                        let bottom = (top + super::ROWS).min(m);
                         let mut start = rows.start;
                         while start < rows.end {
                             let block = start..(start + 8).min(rows.end);
                             let mut c = 0;
-                            // SAFETY: as for this function.
-                            unsafe {
-                                while c + 16 <= whole {
-                                    tiles::<2>(
-                                        tile_rows,
-                                        a,
-                                        k,
-                                        r0,
-                                        block.clone(),
-                                        weight,
-                                        n,
-                                        first + c,
-                                        out,
-                                        c,
-                                        count,
-                                    );
-                                    c += 16;
+                            while c < whole {
+                                let vectors = if c + 16 <= whole { 2 } else { 1 };
+                                let mut r0 = top;
+                                while r0 < bottom {
+                                    let tile_rows = (bottom - r0).min(6);
+                                    let block = block.clone();
+                                    let col = first + c;
+                                    // SAFETY: as for this function.
+                                    unsafe {
+                                        if vectors == 2 {
+                                            tiles::<2>(
+                                                tile_rows, a, k, r0, block, weight, n, col, out, c,
+                                                count,
+                                            );
+                                        } else {
+                                            tiles::<1>(
+                                                tile_rows, a, k, r0, block, weight, n, col, out, c,
+                                                count,
+                                            );
+                                        }
+                                    }
+                                    r0 += tile_rows;
                                 }
-                                while c < whole {
-                                    tiles::<1>(
-                                        tile_rows,
-                                        a,
-                                        k,
-                                        r0,
-                                        block.clone(),
-                                        weight,
-                                        n,
-                                        first + c,
-                                        out,
-                                        c,
-                                        count,
-                                    );
-                                    c += 8;
-                                }
+                                c += 8 * vectors;
                             }
                             start = block.end;
                         }
-                        for r in r0..r0 + tile_rows {
-                            for i in rows.clone() {
-                                let scale = a[r * k + i];
-                                for c in whole..count {
-                                    out[r * count + c] = scale.mul_add(
-                                        get(weight, i * n + first + c),
-                                        out[r * count + c],
-                                    );
-                                }
+                        top = bottom;
+                    }
+                    for r in 0..m {
+                        for i in rows.clone() {
+                            let scale = a[r * k + i];
+                            for c in whole..count {
+                                out[r * count + c] = scale
+                                    .mul_add(get(weight, i * n + first + c), out[r * count + c]);
                             }
                         }
-                        r0 += tile_rows;
                     }
                     return;
                 }
@@ -954,24 +967,32 @@ pub(in crate::native) mod avx512 {
                         }
                     }
                 }
-                let mut r0 = 0;
-                while r0 < m {
-                    let rows = (m - r0).min(6);
-                    let mut c = 0;
-                    while c < count {
-                        let row = (first + c) * k;
-                        // SAFETY: as for this function.
-                        unsafe {
-                            if c + 4 <= count {
-                                tiles::<4>(rows, a, k, r0, weight, row, whole, out, count, c);
-                                c += 4;
-                            } else {
-                                tiles::<1>(rows, a, k, r0, weight, row, whole, out, count, c);
-                                c += 1;
+                // A block of outputs at a time, for every row of `a`: only its
+                // first tile of rows reads its weights from memory.
+                let block = super::output_block::<$element>(k);
+                let mut start = 0;
+                while start < count {
+                    let end = (start + block).min(count);
+                    let mut r0 = 0;
+                    while r0 < m {
+                        let rows = (m - r0).min(6);
+                        let mut c = start;
+                        while c < end {
+                            let row = (first + c) * k;
+                            // SAFETY: as for this function.
+                            unsafe {
+                                if c + 4 <= end {
+                                    tiles::<4>(rows, a, k, r0, weight, row, whole, out, count, c);
+                                    c += 4;
+                                } else {
+                                    tiles::<1>(rows, a, k, r0, weight, row, whole, out, count, c);
+                                    c += 1;
+                                }
                             }
                         }
+                        r0 += rows;
                     }
-                    r0 += rows;
+                    start = end;
                 }
             }
 
@@ -1062,69 +1083,61 @@ pub(in crate::native) mod avx512 {
                             }
                         }
                     }
-                    let mut r0 = 0;
-                    while r0 < m {
-                        let tile_rows = (m - r0).min(6);
-                        // Blocks of 8 weight rows: a tile reads each row of
-                        // its block at a stride of a whole weight row, so a
-                        // block bounds the pages and streams one tile touches
-                        // (unblocked, a wide weight read one page per load).
-                        // Eight streams, as a one-row step reads, were the
-                        // fastest from memory: 0.36 ms for a 5-row gate
-                        // projection against 0.45 ms with 32.
+                    // Blocks of 8 weight rows: a tile reads each row of its
+                    // block at a stride of a whole weight row, so a block
+                    // bounds the pages and streams one tile touches
+                    // (unblocked, a wide weight read one page per load).
+                    // Eight streams, as a one-row step reads, were the
+                    // fastest from memory: 0.36 ms for a 5-row gate
+                    // projection against 0.45 ms with 32.
+                    // Within a block, each tile's columns serve every row of
+                    // `a` in turn: only the first tile of rows reads them
+                    // from memory. `ROWS` rows at most, whose part of the
+                    // output stays in the first-level cache.
+                    let mut top = 0;
+                    while top < m {
+                        let bottom = (top + super::ROWS).min(m);
                         let mut start = rows.start;
                         while start < rows.end {
                             let block = start..(start + 8).min(rows.end);
                             let mut c = 0;
-                            // SAFETY: as for this function.
-                            unsafe {
-                                while c + 64 <= whole {
-                                    tiles::<4>(
-                                        tile_rows,
-                                        a,
-                                        k,
-                                        r0,
-                                        block.clone(),
-                                        weight,
-                                        n,
-                                        first + c,
-                                        out,
-                                        c,
-                                        count,
-                                    );
-                                    c += 64;
+                            while c < whole {
+                                let vectors = if c + 64 <= whole { 4 } else { 1 };
+                                let mut r0 = top;
+                                while r0 < bottom {
+                                    let tile_rows = (bottom - r0).min(6);
+                                    let block = block.clone();
+                                    let col = first + c;
+                                    // SAFETY: as for this function.
+                                    unsafe {
+                                        if vectors == 4 {
+                                            tiles::<4>(
+                                                tile_rows, a, k, r0, block, weight, n, col, out, c,
+                                                count,
+                                            );
+                                        } else {
+                                            tiles::<1>(
+                                                tile_rows, a, k, r0, block, weight, n, col, out, c,
+                                                count,
+                                            );
+                                        }
+                                    }
+                                    r0 += tile_rows;
                                 }
-                                while c < whole {
-                                    tiles::<1>(
-                                        tile_rows,
-                                        a,
-                                        k,
-                                        r0,
-                                        block.clone(),
-                                        weight,
-                                        n,
-                                        first + c,
-                                        out,
-                                        c,
-                                        count,
-                                    );
-                                    c += 16;
-                                }
+                                c += 16 * vectors;
                             }
                             start = block.end;
                         }
-                        for r in r0..r0 + tile_rows {
-                            for i in rows.clone() {
-                                let scale = a[r * k + i];
-                                for c in whole..count {
-                                    out[r * count + c] = scale.mul_add(
-                                        get(weight, i * n + first + c),
-                                        out[r * count + c],
-                                    );
-                                }
+                        top = bottom;
+                    }
+                    for r in 0..m {
+                        for i in rows.clone() {
+                            let scale = a[r * k + i];
+                            for c in whole..count {
+                                out[r * count + c] = scale
+                                    .mul_add(get(weight, i * n + first + c), out[r * count + c]);
                             }
                         }
-                        r0 += tile_rows;
                     }
                     return;
                 }

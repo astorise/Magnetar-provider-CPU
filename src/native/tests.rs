@@ -242,7 +242,7 @@ fn int8_rounded(a: &HostTensor) -> HostTensor {
     HostTensor::new(a.shape.clone(), data).unwrap()
 }
 
-fn assert_close(actual: &HostTensor, expected: &HostTensor, what: &str) {
+pub(super) fn assert_close(actual: &HostTensor, expected: &HostTensor, what: &str) {
     assert_eq!(actual.shape, expected.shape, "{what}");
     let scale = expected
         .data
@@ -1509,6 +1509,74 @@ fn dense_matmuls_match_the_reference_cpu() {
                         &format!("{what}, {level:?}"),
                     );
                 }
+            }
+        }
+    }
+}
+
+/// A product of many rows takes them in tiles over blocks of the weight: a
+/// row's bits are the ones a product of two rows, one tile over the weight,
+/// gives it. All of them are close to the Reference CPU's.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_row_of_a_dense_product_does_not_depend_on_the_rows_beside_it() {
+    if simd_level() != SimdLevel::Avx2 {
+        return;
+    }
+    let product = |wide: bool,
+                   a: &[f32],
+                   m,
+                   [k, n]: [usize; 2],
+                   values: dense::Values<'_>,
+                   transpose_b: bool| {
+        let mut out = vec![0.0_f32; m * n];
+        // SAFETY: the level above has AVX2 and FMA, and `wide` AVX-512F.
+        unsafe {
+            match (wide, transpose_b) {
+                (false, true) => dense::avx2::output_major(a, m, k, values, 0, n, &mut out),
+                (true, true) => dense::avx512::output_major(a, m, k, values, 0, n, &mut out),
+                (false, false) => {
+                    dense::avx2::input_major(a, m, k, 0..k, values, n, 0, n, &mut out)
+                }
+                (true, false) => {
+                    dense::avx512::input_major(a, m, k, 0..k, values, n, 0, n, &mut out)
+                }
+            }
+        }
+        out
+    };
+    let wides: &[bool] = if dense::avx512() {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    // More rows than a tile and than a pass over the weight, and outputs of
+    // several blocks (a weight row of 4099 values takes 16 KiB).
+    for (m, k, n) in [(7, 4099, 37), (13, 4099, 70), (50, 83, 205), (97, 24, 131)] {
+        let a = activations(m as u64, k as u64, 181);
+        let values = compact_values(Encoding::Bf16, n as u64, k as u64, 182);
+        let bits = compact_bits(Encoding::Bf16, &values.data);
+        let weights = [dense::Values::F32(&values.data), dense::Values::Bf16(&bits)];
+        for (wide, transpose_b, weight) in wides.iter().flat_map(|&wide| {
+            [true, false]
+                .into_iter()
+                .flat_map(move |transposed| weights.map(|weight| (wide, transposed, weight)))
+        }) {
+            let together = product(wide, &a.data, m, [k, n], weight, transpose_b);
+            let what = format!("{m}x{k}x{n}, wide {wide}, transposed {transpose_b}");
+            let shape = if transpose_b { [n, k] } else { [k, n] }.map(|size| size as u64);
+            let b = HostTensor::new(shape, values.data.clone()).unwrap();
+            let expected = matmul(&a, &b, false, transpose_b).unwrap();
+            let shaped = HostTensor::new([m as u64, n as u64], together.clone()).unwrap();
+            assert_close_each(&shaped, &expected, &what);
+            for r in 0..m {
+                let row = &a.data[r * k..(r + 1) * k];
+                let pair = product(wide, &[row, row].concat(), 2, [k, n], weight, transpose_b);
+                assert_same_bits(
+                    &together[r * n..(r + 1) * n],
+                    &pair[..n],
+                    &format!("row {r} of {what}"),
+                );
             }
         }
     }

@@ -59,12 +59,30 @@ fn run(
     output: (&str, &[u64]),
     attributes: &Attributes,
 ) -> Result<(), KernelError> {
+    let (advertisement, mut invocation) = prepared(executor, kernel, inputs, output, attributes);
+    if advertisement.workspace.required {
+        let mut memory = MemoryManager::default();
+        let workspace = executor.allocate_workspace(&mut memory, 4096).unwrap();
+        invocation = invocation.with_workspace(workspace);
+    }
+    let catalog = magnetar_core::operator::initial_operator_catalog();
+    let operator = catalog.get(&advertisement.implemented_operator).unwrap();
+    let result = executor.execute_invocation(&advertisement, operator, &invocation);
+    result.error.map_or(Ok(()), Err)
+}
+
+/// The invocation that [`run`] dispatches.
+fn prepared(
+    executor: &ReferenceCpuExecutor,
+    kernel: &str,
+    inputs: &[&str],
+    output: (&str, &[u64]),
+    attributes: &Attributes,
+) -> (KernelAdvertisement, KernelInvocation) {
     let advertisement = native_cpu_kernel_advertisements()
         .into_iter()
         .find(|advertisement| advertisement.id.name == kernel)
         .unwrap();
-    let catalog = magnetar_core::operator::initial_operator_catalog();
-    let operator = catalog.get(&advertisement.implemented_operator).unwrap();
     let mut invocation = KernelInvocation::new(
         KernelInvocationId::new("by-row"),
         advertisement.implemented_operator.clone(),
@@ -83,13 +101,7 @@ fn run(
             .map_or(vec![4, KV_WIDTH], StoredTensor::shape);
         invocation = invocation.with_input(resource(id, &shape));
     }
-    if advertisement.workspace.required {
-        let mut memory = MemoryManager::default();
-        let workspace = executor.allocate_workspace(&mut memory, 4096).unwrap();
-        invocation = invocation.with_workspace(workspace);
-    }
-    let result = executor.execute_invocation(&advertisement, operator, &invocation);
-    result.error.map_or(Ok(()), Err)
+    (advertisement, invocation)
 }
 
 /// Both executors of this crate, the native one with its one-row pool.
@@ -327,6 +339,170 @@ fn each_attention_row_has_the_bits_of_its_own_step() {
                 }
             }
         }
+    }
+}
+
+/// The positions, and the pass that reads them: Q rotated, then attended.
+fn rotated_pass(stores: &[&str]) -> [(&'static str, Vec<String>, &'static str, Attributes); 2] {
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let rope = attributes(&[
+        ("base", Value::Float(10_000.0)),
+        ("dimension", Value::Integer(DIM as i64)),
+        ("head_count", Value::Integer(HEADS as i64)),
+    ]);
+    let attend = [&["rotated", "k", "v", "held"], stores].concat();
+    [
+        ("rope-by-row", names(&["q", "held"]), "rotated", rope),
+        (
+            "attention-by-row",
+            names(&attend),
+            "out",
+            attention_attributes(),
+        ),
+    ]
+}
+
+/// A pass captured over the stores of some sessions is replayed over those of
+/// others, no larger, each at its own position: every bit is the one of the
+/// pass run on them, and the captured stores are left alone.
+#[test]
+fn a_captured_pass_is_replayed_over_the_stores_of_other_sessions() {
+    use magnetar_provider_api::{StepCaptureRequest, StepReplayError};
+    let id = |name: &str| TensorResourceId::new(name);
+    let catalog = magnetar_core::operator::initial_operator_catalog();
+    let out_shape = [2, Q_WIDTH];
+    for threads in [1, 4] {
+        let executor = NativeCpuExecutor::with_pools(true, true, threads, Some(1));
+        assert!(executor.replays_on_other_stores());
+        let reference = executor.reference();
+        Pass::new(reference, &[(6, 9), (1, 5)]);
+        let mut memory = MemoryManager::default();
+        executor
+            .begin_step_capture(&StepCaptureRequest {
+                advancing_attributes: vec!["row_offset".into()],
+            })
+            .unwrap();
+        for (kernel, inputs, output, form) in rotated_pass(&["k0", "v0", "k1", "v1"]) {
+            let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            let output = (output, &out_shape[..]);
+            let (advertisement, mut invocation) =
+                prepared(reference, kernel, &inputs, output, &form);
+            if advertisement.workspace.required {
+                let workspace = reference.allocate_workspace(&mut memory, 4096).unwrap();
+                invocation = invocation.with_workspace(workspace);
+            }
+            let operator = catalog.get(&advertisement.implemented_operator).unwrap();
+            let handle = executor
+                .submit_kernel(&advertisement, operator, &invocation, &mut memory)
+                .unwrap();
+            executor.complete_kernel(&handle).unwrap();
+        }
+        let capture = executor.end_step_capture().unwrap();
+        let captured = ["k0", "v0", "k1", "v1"].map(|store| read(reference, store));
+
+        // Two others, with 5 and 4 rows, one of them at the start; the same
+        // stores and rows for the pass run directly.
+        let oracle = NativeCpuExecutor::with_pools(true, true, threads, Some(1));
+        for executor in [reference, oracle.reference()] {
+            for (seed, (store, rows)) in [("ka", 5), ("va", 5), ("kb", 4), ("vb", 4)]
+                .into_iter()
+                .enumerate()
+            {
+                write(
+                    executor,
+                    store,
+                    &varied(&[rows, KV_WIDTH], 40 + seed as u64),
+                );
+            }
+            for (seed, (rows, width)) in [("q", Q_WIDTH), ("k", KV_WIDTH), ("v", KV_WIDTH)]
+                .into_iter()
+                .enumerate()
+            {
+                write(executor, rows, &varied(&[2, width], 50 + seed as u64));
+            }
+        }
+        let at = |positions: [f32; 2]| HostTensor::new([2], positions.to_vec()).unwrap();
+        let others = |first: [&str; 2], second: [&str; 2]| {
+            let captured = ["k0", "v0", "k1", "v1"].map(id);
+            let instead = [first, second].concat();
+            captured
+                .into_iter()
+                .zip(instead.into_iter().map(id))
+                .collect::<Vec<_>>()
+        };
+        for (positions, first, second) in [
+            ([4.0, 0.0], ["ka", "va"], ["kb", "vb"]),
+            ([1.0, 3.0], ["kb", "vb"], ["ka", "va"]),
+        ] {
+            let stores = others(first, second);
+            executor
+                .replay_step_on(&capture, vec![(id("held"), at(positions))], &stores)
+                .unwrap();
+            write(oracle.reference(), "held", &at(positions));
+            for (kernel, inputs, output, form) in rotated_pass(&[first, second].concat()) {
+                let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+                let output = (output, &out_shape[..]);
+                run(oracle.reference(), kernel, &inputs, output, &form).unwrap();
+            }
+            for tensor in ["out", "ka", "va", "kb", "vb"] {
+                let (got, want) = (read(reference, tensor), read(oracle.reference(), tensor));
+                assert_eq!(
+                    bits(&got.data),
+                    bits(&want.data),
+                    "{tensor} at {positions:?}"
+                );
+            }
+        }
+        for (store, before) in ["k0", "v0", "k1", "v1"].into_iter().zip(&captured) {
+            assert_eq!(
+                bits(&read(reference, store).data),
+                bits(&before.data),
+                "{store}"
+            );
+        }
+
+        // What does not fit runs nothing.
+        let before = ["held", "out", "ka", "k1"].map(|tensor| read(reference, tensor));
+        let refused = |positions: [f32; 2], stores: &[(TensorResourceId, TensorResourceId)]| {
+            let inputs = vec![(id("held"), at(positions))];
+            let refusal = executor.replay_step_on(&capture, inputs, stores);
+            assert!(
+                matches!(refusal, Err(StepReplayError::Invalidated { .. })),
+                "{refusal:?}"
+            );
+        };
+        refused([5.0, 0.0], &others(["ka", "va"], ["kb", "vb"]));
+        refused([0.0, 0.0], &others(["ka", "va"], ["k0", "v0"]));
+        refused([0.0, 0.0], &others(["ka", "va"], ["ka", "va"]));
+        for (store, precision) in [
+            ("k-rounded", KvStorePrecision::Bf16),
+            ("k-compact", KvStorePrecision::Tq4),
+        ] {
+            let head = if precision.is_turboquant() { 8 } else { DIM };
+            let shape = [4, KV_WIDTH];
+            assert!(reference.write_zeroed_kv_store(&id(store), &shape, precision, head));
+        }
+        refused([0.0, 0.0], &others(["k-rounded", "va"], ["kb", "vb"]));
+        refused([0.0, 0.0], &others(["k-compact", "va"], ["kb", "vb"]));
+        for (tensor, before) in ["held", "out", "ka", "k1"].into_iter().zip(&before) {
+            assert_eq!(
+                bits(&read(reference, tensor).data),
+                bits(&before.data),
+                "{tensor}"
+            );
+        }
+        // The captured stores again, at other positions.
+        executor
+            .replay_step(&capture, 0, vec![(id("held"), at([0.0, 2.0]))])
+            .unwrap();
+        executor.release_step_capture(&capture);
+        let gone = executor.replay_step_on(&capture, vec![], &[]);
+        assert!(matches!(gone, Err(StepReplayError::Invalidated { .. })));
     }
 }
 

@@ -8,9 +8,13 @@
 //! reads and writes the same resources a per-node run would, whatever
 //! storage they have now: a replay is never stale. A host write during the
 //! capture (data a replay would not repeat) fails the capture.
+//!
+//! A pass over one row of each of several sessions also replays over the
+//! stores of others (`replay-passes-over-any-stores`): the recorded
+//! `attention-by-row` invocations read and write those instead.
 
 use super::*;
-use magnetar_provider_api::{StepCaptureId, StepReplayError};
+use magnetar_provider_api::{CapturedRowStores, StepCaptureId, StepReplayError};
 
 #[derive(Default)]
 pub(super) struct Recording {
@@ -21,6 +25,19 @@ pub(super) struct Recording {
     pub(super) failure: Option<String>,
     /// How a replay runs the invocations, worked out at the first replay.
     pub(super) schedule: std::sync::OnceLock<Vec<Scheduled>>,
+    /// The sessions' stores the step fills, worked out at the first replay
+    /// over others.
+    pub(super) row_stores: std::sync::OnceLock<CapturedRowStores>,
+}
+
+impl Recording {
+    pub(super) fn row_stores(&self) -> &CapturedRowStores {
+        self.row_stores.get_or_init(|| {
+            let mut stores = CapturedRowStores::default();
+            (self.invocations.iter()).for_each(|invocation| stores.capture(invocation));
+            stores
+        })
+    }
 }
 
 /// One step of a replay: recorded invocations by index, run in this
@@ -80,6 +97,27 @@ pub(super) fn advanced<'a>(
         }
     }
     Ok(std::borrow::Cow::Owned(invocation))
+}
+
+/// `invocation` over the stores that take the place of its own, each with
+/// the shape it has now: borrowed when it reads none of them.
+pub(super) fn over_other_stores<'a>(
+    invocation: &'a KernelInvocation,
+    stores: &BTreeMap<TensorResourceId, (TensorResourceId, Vec<u64>)>,
+) -> std::borrow::Cow<'a, KernelInvocation> {
+    let changes =
+        |input: &magnetar_kernel::kernel::KernelResource| stores.contains_key(&input.resource.id);
+    if !invocation.inputs.iter().any(changes) {
+        return std::borrow::Cow::Borrowed(invocation);
+    }
+    let mut invocation = invocation.clone();
+    for input in &mut invocation.inputs {
+        if let Some((store, shape)) = stores.get(&input.resource.id) {
+            input.resource.id = store.clone();
+            input.resource.descriptor.shape = ShapeDescriptor::new(shape.clone());
+        }
+    }
+    std::borrow::Cow::Owned(invocation)
 }
 
 /// A replay failure, as the Provider reports it.

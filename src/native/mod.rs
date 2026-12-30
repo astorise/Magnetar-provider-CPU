@@ -2356,6 +2356,18 @@ impl NativeCpuExecutor {
         Ok(())
     }
 
+    fn captured_step(
+        &self,
+        id: &magnetar_provider_api::StepCaptureId,
+    ) -> Result<Arc<capture::Recording>, magnetar_provider_api::StepReplayError> {
+        let captures = &self.capture.lock().unwrap().captures;
+        captures.get(id).cloned().ok_or_else(|| {
+            magnetar_provider_api::StepReplayError::Invalidated {
+                reason: format!("no capture {}", id.as_str()),
+            }
+        })
+    }
+
     /// Fails the step capture in progress, if any: `what` writes host data
     /// a replay would not write again.
     fn poison_capture(&self, what: &str) {
@@ -2798,16 +2810,7 @@ impl ProviderExecutionApi for NativeCpuExecutor {
         offset: u64,
         inputs: Vec<(TensorResourceId, HostTensor)>,
     ) -> Result<(), magnetar_provider_api::StepReplayError> {
-        let recording = self
-            .capture
-            .lock()
-            .unwrap()
-            .captures
-            .get(id)
-            .cloned()
-            .ok_or_else(|| magnetar_provider_api::StepReplayError::Invalidated {
-                reason: format!("no capture {}", id.as_str()),
-            })?;
+        let recording = self.captured_step(id)?;
         // Every attribute advanced first: an offset that does not fit runs
         // nothing.
         let invocations = recording
@@ -2837,6 +2840,39 @@ impl ProviderExecutionApi for NativeCpuExecutor {
             .padding_rows
             .store(0, std::sync::atomic::Ordering::Relaxed);
         ran
+    }
+
+    fn replays_on_other_stores(&self) -> bool {
+        self.supports_step_capture()
+    }
+
+    fn replay_step_on(
+        &self,
+        id: &magnetar_provider_api::StepCaptureId,
+        inputs: Vec<(TensorResourceId, HostTensor)>,
+        stores: &[(TensorResourceId, TensorResourceId)],
+    ) -> Result<(), magnetar_provider_api::StepReplayError> {
+        let recording = self.captured_step(id)?;
+        // A block-codec store holds rounded rows, which `attention-by-row`
+        // does not write.
+        let held = |id: &TensorResourceId| {
+            let storage = self.inner.storage.lock().unwrap();
+            let rounded = self.inner.rounded_stores.lock().unwrap();
+            let store = storage.get(id)?.host()?;
+            (!rounded.contains_key(id)).then(|| store.shape.clone())
+        };
+        let replay = recording
+            .row_stores()
+            .replay_on(&inputs, stores, held)
+            .map_err(|reason| magnetar_provider_api::StepReplayError::Invalidated { reason })?;
+        let invocations: Vec<_> = (recording.invocations.iter())
+            .map(|invocation| capture::over_other_stores(invocation, &replay.stores))
+            .collect();
+        for (id, tensor) in inputs {
+            self.forget_packed(&id);
+            self.inner.write_tensor(id, tensor);
+        }
+        self.run_recorded(&recording, &invocations)
     }
 
     fn release_step_capture(&self, id: &magnetar_provider_api::StepCaptureId) {
